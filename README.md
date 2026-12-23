@@ -9,7 +9,9 @@ or imports. You need to review concepts, algorithm choices, architecture.
 So meat uses a model to reduce a diff to the important parts.
 It shows you the meat.
 
-Install with:
+This branch also includes a [Linux CLI written in Blood](blood/README.md). Both implementations use the same review rubric and share test fixtures.
+
+## Install the Go CLI
 
 ```
 go install meat.dev/cmd/meat@latest

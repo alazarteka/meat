@@ -1,0 +1,142 @@
+namespace meat
+
+@derive(std.Json)
+pub struct ResultData {
+    summary: str, smart_diff: str, input_tokens: u64, output_tokens: u64, elision: str
+}
+
+priv fn manifest(r: Reading) -> str {
+    if r.raw == 0 { return "" }
+    if r.text.trim() == "" { return "elided all ${r.raw} changed lines in ${r.files} files" }
+    let s = "kept ${r.kept}/${r.raw} changed lines"
+    if r.visible > 0 { s.push(" in ${r.visible}/${r.files} files") }
+    s
+}
+
+priv fn render(r: ResultData,json: bool) needs { std.sys.Stdio,std.sys.Process,std.sys.Fs } {
+    if json { std.sys.Stdio.write_out("${std.json.encode(r)}\n") ?? (); return }
+    let tty = std.sys.Stdio.is_tty(1)
+    let body = "# ${r.summary}\n"
+    if r.elision != "" { body.push("# ${r.elision}\n") }
+    body.push("\n")
+    if tty && git(["config","--get-colorbool","color.diff","true"]).trim() == "true" {
+        let colors: Vec<str> = []
+        for pair in ["meta bold","frag cyan","old red","new green"] {
+            let parts = pair.split(" ")
+            colors.push(git(["config","--get-color","color.diff.${parts[0]}",parts[1].clone()]))
+        }
+        for line in r.smart_diff.lines() {
+            let k: u64 = if line.starts_with("diff ") || line.starts_with("index ") || line.starts_with("--- ") || line.starts_with("+++ ") { 0 }
+                else if line.starts_with("@@") { 1 } else if line.starts_with("-") { 2 } else if line.starts_with("+") { 3 } else { 4 }
+            if k == 4 { body.push("$line\n") } else { body.push("${colors[k]}$line\u{1b}[m\n") }
+        }
+    } else { body.push(r.smart_diff) }
+    if tty {
+        let pager = git(["var","GIT_PAGER"]).trim()
+        if pager != "" && pager != "cat" {
+            let tmp = execute("mktemp",["/tmp/meat.XXXXXXXXXX"],5000000000).trim()
+            if tmp != "" {
+                defer { std.sys.Fs.remove(tmp) ?? () }
+                if (try std.sys.write_text(tmp,body)).is_ok() {
+                    let cmd = std.sys.command("sh")
+                    cmd.args = ["-c","export LESS=FRX; $pager < \"$$1\"","meat",tmp.clone()]
+                    cmd.stdout = .Inherit
+                    let status: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+                    if status.is_some() { return }
+                }
+            }
+        }
+    }
+    std.sys.Stdio.write_out(body) ?? ()
+}
+
+priv fn fail_cli(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("meat: $msg")
+    1
+}
+
+priv fn source(rev: str) -> str needs { std.sys.Stdio,std.sys.Process } {
+    if rev == "-w" { return git(["diff"]) }
+    if rev == "-staged" { return git(["diff","--staged"]) }
+    if rev.contains("..") { return git(["diff",rev.clone()]) }
+    if rev == "" && !std.sys.Stdio.is_tty(0) {
+        let bytes = std.bytes.Bytes.new()
+        while (std.sys.Stdio.read_in(mut bytes) ?? 0) > 0 {
+            if bytes.len() > 4194304 { return "" }
+        }
+        return bytes.to_str() ?? ""
+    }
+    git(["show","--format=fuller","-m","--first-parent",if rev == "" { "HEAD" } else { rev.clone() }])
+}
+
+priv fn run_cli() -> u8 needs { Http, std.sys.Stdio,std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock } {
+    let args = std.os.args()
+    let model = env("MEAT_MODEL")
+    let rev = ""
+    let plan_path = ""
+    let json = false
+    let fresh = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if a == "--help" || a == "-h" || a == "-help" {
+            std.sys.Stdio.write_out("meat [-model MODEL] [-no-cache] [-json] [-staged | -w | REV | A...B]\nReads a piped diff or HEAD by default. Use -plan FILE to apply a local JSON plan offline.\nSet OPENAI_API_KEY or ANTHROPIC_API_KEY, MEAT_MODEL and optionally MEAT_CACHE.\n") ?? ()
+            return 0
+        }
+        if a == "-json" || a == "--json" { json = true }
+        else if a == "-no-cache" || a == "--no-cache" { fresh = true }
+        else if a == "-model" || a == "--model" || a == "-plan" {
+            if i == args.len() { return fail_cli("missing value for $a") }
+            if a == "-plan" { plan_path = args[i].clone() } else { model = args[i].clone() }
+            i += 1
+        } else if a.starts_with("-model=") { model = a[7..a.len()].clone() }
+        else {
+            if rev != "" { return fail_cli("select one diff source") }
+            if a == "--staged" { rev = "-staged" }
+            else if a.starts_with("-") && a != "-w" && a != "-staged" { return fail_cli("unknown flag $a") }
+            else { rev = a.clone() }
+        }
+    }
+    if model == "" { model = "gpt-5.6-sol" }
+    let diff = source(rev)
+    if diff.trim() == "" { return fail_cli("no diff to read, invalid revision, or input over 4 MiB") }
+    if diff.len() > 4194304 { return fail_cli("input exceeds 4 MiB") }
+    let best = Answer {}
+    if plan_path != "" {
+        let data = std.sys.Fs.read_text(plan_path) ?? return fail_cli("cannot read plan")
+        best.reading = apply(diff,parse_plan(data) ?? return fail_cli("invalid JSON plan"))
+        best.summary = std.json.Cursor.new(data).str_or("summary","Offline plan") ?? "Offline plan"
+    } else {
+        let home = env("HOME")
+        let dir = std.sys.Env.var("MEAT_CACHE") ?? if home == "" { "" } else { "$home/.meat" }
+        let path = ""
+        if dir != "" {
+            let protocol = "blood-v3${rubric()}${openai_tools()}${claude_tools()}${prompt("",true)}${prompt("",false)}${user_prompt_moves()}${no_tool_call_nudge()}"
+            let key = std.enc.hex_32(std.crypto.sha256("$protocol\n$model\n$diff"))
+            path = "$dir/$key.json"
+        }
+        if dir != "" && !fresh {
+            let cached = std.sys.Fs.read_text(path) ?? ""
+            if (try std.json.decode<ResultData>(cached)) is .Ok(r) { render(r,json); return 0 }
+        }
+        let p = provider(model)
+        if p.url == "" { return fail_cli("set ${p.key} or a provider base URL") }
+        let root = repo_root()
+        best = abridge(p,root,diff,!json && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2))
+        if best.reading.error != "" { return fail_cli(best.reading.error) }
+        if dir != "" {
+            std.sys.Fs.create_dir_mode(dir,448) ?? ()
+            std.sys.Fs.write_atomic(path,std.json.encode(output(best))) ?? ()
+        }
+    }
+    if best.reading.error != "" { return fail_cli(best.reading.error) }
+    render(output(best),json)
+    0
+}
+
+priv fn output(a: Answer) -> ResultData {
+    ResultData { summary:a.summary.clone(), smart_diff:a.reading.text.clone(), input_tokens:a.input,output_tokens:a.output,elision:manifest(a.reading) }
+}
+
+pub fn main() -> u8 { provide { std.sys.Host, Http } { run_cli() } }

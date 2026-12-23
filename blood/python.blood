@@ -1,0 +1,208 @@
+namespace meat
+
+// Keep only Python code outside comments and literals. Record quote transitions
+// separately so closing a string and starting another cannot cancel out.
+priv struct Lexed {
+    code: str = "", triple: u8 = 0, opened: bool = false, closed: bool = false,
+    depth: i64 = 0, low: i64 = 0, boundaries: str = ""
+}
+
+priv fn scan_python(s: str,initial: u8) -> Lexed {
+    let lex = Lexed { triple:initial }
+    let single: u8 = 0
+    let i: u64 = 0
+    let begin: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if (lex.triple != 0 || single != 0) && c == 92 {
+            i = std.num.min(i+2,s.len())
+            begin = i
+            continue
+        }
+        if single != 0 {
+            if c == single { single = 0 }
+            i += 1
+            begin = i
+            continue
+        }
+        let quote = c == 34 || c == 39
+        let three = quote && i+2 < s.len() && s.byte(i+1) == c && s.byte(i+2) == c
+        if lex.triple != 0 {
+            if c == lex.triple && three {
+                lex.closed = true
+                lex.triple = 0
+                lex.boundaries.push(s[i..i+3])
+                i += 3
+            } else { i += 1 }
+            begin = i
+            continue
+        }
+        if c == 35 { break }
+        if quote {
+            lex.code.push(s[begin..i])
+            lex.code.push(" ")
+            if three {
+                lex.triple = c
+                lex.opened = true
+                lex.boundaries.push(s[i..i+3])
+                i += 3
+            } else { single = c; i += 1 }
+            begin = i
+            continue
+        }
+        if c == 40 || c == 91 || c == 123 { lex.depth += 1; lex.boundaries.push(s[i..i+1]) }
+        if c == 41 || c == 93 || c == 125 {
+            lex.depth -= 1
+            lex.low = std.num.min(lex.low,lex.depth)
+            lex.boundaries.push(s[i..i+1])
+        }
+        i += 1
+    }
+    if begin < i { lex.code.push(s[begin..i]) }
+    lex.code = lex.code.trim()
+    lex
+}
+
+priv fn definition(s: str) -> bool {
+    s.starts_with("def ") || s.starts_with("async def ") || s.starts_with("class ")
+}
+
+priv fn header(s: str) -> bool {
+    if definition(s) || suite(s) { return true }
+    for token in ["if","elif","for","while","with","except","except*","match","case","async with","async for"] {
+        if s.starts_with("$token ") || s.starts_with("$token(") || s.starts_with("$token\t") { return true }
+    }
+    false
+}
+
+priv fn omitted(row: Row) -> bool {
+    !row.auto && (hidden(row) || row.action == "fold")
+}
+
+// Look only as far as the current hunk. A signature-only patch is legal
+// when the original did not show the function body either.
+priv fn anchor_issue(lines: Vec<str>,rows: Vec<Row>,start: u64,decorator: bool) -> str {
+    let depth: i64 = 0
+    let level = indent(source_body(lines[start]))
+    let complete = false
+    let original = false
+    let removed = omitted(rows[start])
+    for i in start..lines.len() {
+        if rows[i].hunk != rows[start].hunk { break }
+        if rows[i].mark == "-" { continue }
+        let body = source_body(lines[i])
+        let text = body.trim()
+        if text == "" || text.starts_with("#") { continue }
+        if !complete {
+            let lex = scan_python(body,0)
+            depth += lex.depth
+            if depth <= 0 {
+                if !decorator && !lex.code.ends_with(":") { return "" }
+                complete = true
+                if omitted(rows[i]) != removed { return "partial Python header at ${start+1}" }
+            }
+            continue
+        }
+        if decorator {
+            if indent(body) == level && (definition(text) || text.starts_with("@")) && omitted(rows[i]) != removed {
+                return "detached Python decorator at ${start+1}"
+            }
+            return ""
+        }
+        if indent(body) <= level { break }
+        original = true
+        if !hidden(rows[i]) {
+            if removed { return "hidden Python suite owner at ${start+1}" }
+            return ""
+        }
+    }
+    if original && !removed { return "empty Python suite on line ${start+1}" }
+    ""
+}
+
+// Diffs can begin inside a docstring. Scan each removed region on its
+// own as well as in the inherited string state. Never bridge two literals.
+priv fn balanced_region(lines: Vec<str>,rows: Vec<Row>,first: u64,side: str,inherited: u8) -> bool {
+    let triple: u8 = 0
+    let entered = false
+    let depth: i64 = 0
+    let valid_depth = true
+    for j in first..lines.len() {
+        if rows[j].hunk != rows[first].hunk { break }
+        if rows[j].mark != side && rows[j].mark != " " { continue }
+        if !omitted(rows[j]) { break }
+        let text = source_body(lines[j]).trim()
+        let lex = scan_python(text,triple)
+        if j == first && inherited != 0 && text.len() == 3 && lex.opened { return false }
+        if lex.opened { entered = true }
+        triple = lex.triple
+        if depth+lex.low < 0 { valid_depth = false }
+        depth += lex.depth
+    }
+    if inherited != 0 && !entered { return true }
+    triple == 0 && valid_depth && depth == 0
+}
+
+priv fn python_guard(lines: Vec<str>,rows: Vec<Row>,side: str) -> str {
+    let defs: Set<str> = Set.new()
+    let triple: u8 = 0
+    let active: Set<u64> = Set.new()
+    for row in rows {
+        if row.py && row.mark != " " && !hidden(row) { let _ = active.insert(row.hunk) }
+    }
+    let joined = false
+    let previous = false
+    for i in 0..lines.len() {
+        let row = rows[i]
+        if lines[i].starts_with("diff --git ") { defs = Set.new() }
+        if lines[i].starts_with("@@") {
+            previous = false
+            triple = 0
+            joined = false
+        }
+        if !row.py || (row.mark != side && row.mark != " ") { continue }
+        let body = source_body(lines[i])
+        let lex = scan_python(body,triple)
+        let before = triple
+        triple = lex.triple
+        let clean = lex.code
+        let omit = omitted(row)
+        if joined && omit != previous { return "broken Python continuation on line ${i+1}" }
+        joined = clean.ends_with("\\")
+        if active.contains(row.hunk) && omit && !previous && !balanced_region(lines,rows,i,side,before) {
+            return "hidden region crosses Python boundary at ${i+1}"
+        }
+        previous = omit
+        if row.action == "replace" {
+            let projected = scan_python(source_body(row.rendered),before)
+            if projected.boundaries != lex.boundaries { return "changed Python expression or string boundary" }
+        }
+        if side == "-" || row.auto || before != 0 || clean == "" { continue }
+        if clean.starts_with("@") || header(clean) {
+            if row.action == "replace" || row.action == "fold" || row.action == "hidden" {
+                return "cannot shorten Python structural anchor at ${i+1}"
+            }
+            let issue = anchor_issue(lines,rows,i,clean.starts_with("@"))
+            if issue != "" { return issue }
+        }
+        let eq = clean.find(" = ") ?? clean.len()
+        if eq < clean.len() {
+            let key = clean[0..eq].trim()
+            if !key.contains(" ") && !key.contains("[") {
+                if omit { let _ = defs.insert(key.clone()) } else { let _ = defs.remove(key) }
+            }
+        }
+        if !omit && defs.len() > 0 {
+            let src = if row.action == "replace" { scan_python(source_body(row.rendered),before).code } else { clean.clone() }
+            let start: u64 = 0
+            for j in 0..=src.len() {
+                if j == src.len() || !(identifier(src.byte(j)) || src.byte(j) == 46) {
+                    if start < j && defs.contains(src[start..j]) { return "hides definition ${src[start..j]} used on line ${i+1}" }
+                    start = j+1
+                }
+            }
+        }
+    }
+
+    ""
+}

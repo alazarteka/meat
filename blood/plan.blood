@@ -1,0 +1,274 @@
+namespace meat
+
+@derive(Copy,std.Json)
+pub struct Span { start_line: u64, end_line: u64 }
+@derive(std.Json)
+pub struct Edit { line: u64, old: str, new: str }
+@derive(std.Json)
+pub struct Plan { remove: Vec<Span>, replace: Vec<Edit>, fold: Vec<Span> }
+
+pub struct Reading {
+    text: str = "", error: str = "", raw: u64 = 0, kept: u64 = 0,
+    files: u64 = 0, visible: u64 = 0, folds: u64 = 0
+}
+
+priv fn bad(message: str) -> Reading { Reading { error: message.clone() } }
+
+priv fn indent(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && (s.byte(i) == 32 || s.byte(i) == 9) { i += 1 }
+    i
+}
+
+priv fn projection(old: str, replacement: str) -> bool {
+    let s = replacement.replace("…", "...")
+    if !s.contains("...") || s.contains("....") || s.contains("\n") || s.contains("\r") { return false }
+    let parts = s.split("...")
+    if !old.starts_with(parts[0]) { return false }
+    let pos = parts[0].len()
+    for i in 1..parts.len() {
+        if pos >= old.len() { return false }
+        let p = parts[i]
+        if i+1 == parts.len() { return old.ends_with(p) && old.len()-p.len() > pos }
+        let next = old.find_from(p,pos+1) ?? old.len()
+        if next == old.len() { return false }
+        pos = next + p.len()
+    }
+    false
+}
+
+priv fn imported(s: str) -> bool {
+    for prefix in ["import ", "from ", "use ", "pub use ", "pub(crate) use ", "# include ", "#include ", "#include<", "#import ", "require ", "require(", "using ", "export import "] {
+        if s.starts_with(prefix) {
+            if prefix == "from " { return s.contains(" import ") }
+            if prefix == "using " { return s.ends_with(";") && !s.contains("(") }
+            return true
+        }
+    }
+    (s.starts_with("const ") || s.starts_with("let ") || s.starts_with("var ")) && s.contains("= require(")
+}
+
+priv struct Row {
+    mark: str = "", hunk: u64 = 0, auto: bool = false,
+    action: str = "", rendered: str = "", py: bool = false
+}
+
+priv fn classify(lines: Vec<str>) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let h: u64 = 0
+    let py = false
+    let prose = false
+    let go_file = false
+    let embedded: Map<str,bool> = Map.new()
+    let closing: Map<str,str> = Map.new()
+    for i in 0..lines.len() {
+        let s = lines[i]
+        let row = Row { rendered: s.clone() }
+        if s.starts_with("--- ") && i+2 < lines.len() && lines[i+1].starts_with("+++ ") && lines[i+2].starts_with("@@") && (s.starts_with("--- a/") || s == "--- /dev/null") { h = 0 }
+        if s.starts_with("diff --git ") || (h == 0 && s.starts_with("+++ ")) {
+            h = 0
+            go_file = s.ends_with(".go")
+            prose = s.ends_with(".md") || s.ends_with(".txt") || s.ends_with(".rst")
+            py = s.trim().ends_with(".py") || s.trim().ends_with(".pyi")
+            closing = Map.new()
+        } else if s == "-- " && i+1 < lines.len() && !lines[i+1].starts_with("+") && !lines[i+1].starts_with("-") && !lines[i+1].starts_with(" ") {
+            h = 0
+        } else if s.starts_with("@@") && !s.starts_with("@@@") {
+            h = i+1
+            embedded = Map.new()
+            closing = Map.new()
+            if s.ends_with(" import (") && i+1 < lines.len() && !lines[i+1].contains("()") {
+                closing.insert("+",")")
+                closing.insert("-",")")
+            }
+        } else if h > 0 && (s.starts_with("+") || s.starts_with("-") || s.starts_with(" ")) {
+            let mark = s[0..1].clone()
+            row.mark = mark.clone()
+            row.hunk = h
+            row.py = py
+            let body = s[1..s.len()].trim()
+            if prose { rows.push(move row); continue }
+            if body.starts_with("} = require(") {
+                let j = i
+                while j > 0 && rows[j-1].hunk == h && rows[j-1].mark == mark {
+                    j -= 1
+                    let prev = source_body(lines[j]).trim()
+                    if prev == "const {" || prev == "let {" || prev == "var {" {
+                        for k in j..i { rows[k].auto = true }
+                        row.auto = true
+                        break
+                    }
+                    if prev.contains("}") || prev.contains(";") { break }
+                }
+            }
+
+            for side in ["+", "-"] {
+                if side != mark && mark != " " { continue }
+                let inside = embedded.get(side) ?? false
+                if (go_file && body.contains("`") && body.split("`").len()%2 == 0) || (py && body.contains("\"\"\"") && body.split("\"\"\"").len()%2 == 0) {
+                    embedded.insert(side.clone(),!inside)
+                }
+                if inside && body.is_empty() && i > 0 && rows[i-1].auto { row.auto = true }
+                let stop = closing.get(side) ?? ""
+                if body == "`" || body == "\"\"\"" { let _ = closing.remove(side); continue }
+                if !stop.is_empty() {
+                    row.auto = true
+                    if body.contains(stop) { let _ = closing.remove(side) }
+                } else if imported(body) {
+                    if go_file && !inside && !body.starts_with("import ") { continue }
+                    if inside && ((body.starts_with("use ") && !body.contains("::")) || (body.starts_with("#include ") && !body.contains("<") && !body.contains("\""))) { continue }
+                    row.auto = true
+                    if body.contains("(") && !body.contains(")") { closing.insert(side.clone(), ")") }
+                    if body.contains("{") && !body.contains("}") { closing.insert(side.clone(), "}") }
+                }
+            }
+        }
+        rows.push(move row)
+    }
+    import_framing(lines,mut rows)
+    rows
+}
+
+priv fn valid_span(r: Span,n: u64) -> bool {
+    r.start_line > 0 && r.start_line <= r.end_line && r.end_line <= n
+}
+
+pub fn apply(diff: str, plan: Plan) -> Reading {
+    let issue_input = unsupported(diff)
+    if issue_input != "" { return bad(issue_input) }
+    let lines = diff.lines()
+    let rows = classify(lines)
+    let pairs = moves(lines,rows)
+    for pair in pairs {
+        for k in 0..pair.size {
+            let a = pair.minus+k
+            let b = pair.plus+k
+            if rows[a].auto || rows[b].auto { rows[a].auto = true; rows[b].auto = true }
+        }
+    }
+    let fold_end: Map<u64,u64> = Map.new()
+    for r in plan.remove {
+        if !valid_span(r,lines.len()) { return bad("invalid remove range") }
+        for i in r.start_line-1..r.end_line {
+            if rows[i].auto { continue }
+            if rows[i].action != "" { return bad("overlapping edits") }
+            rows[i].action = "remove"
+        }
+    }
+    for r in plan.fold {
+        if !valid_span(r,lines.len()) || r.start_line == r.end_line { return bad("invalid fold range") }
+        let start = r.start_line-1
+        let mark = rows[start].mark.clone()
+        if mark.is_empty() { return bad("fold must start on source") }
+        if rows[start].auto {
+            for i in start..r.end_line { if !rows[i].auto { return bad("fold crosses imports") } }
+            continue
+        }
+        let anchor = start
+        while anchor+1 < r.end_line && lines[anchor].trim() == mark { anchor += 1 }
+        let first = lines[anchor]
+        let width = indent(first[1..first.len()])
+        for i in start..r.end_line {
+            if rows[i].action != "" || rows[i].mark != mark || rows[i].hunk != rows[start].hunk || rows[i].auto != rows[start].auto { return bad("mixed or overlapping fold at ${i+1}") }
+            let line = lines[i]
+            while line.trim() != mark && width > 0 && !line.starts_with(first[0..width+1]) { width -= 1 }
+            rows[i].action = "hidden"
+        }
+        fold_end.insert(start,r.end_line-1)
+        rows[start].action = "fold"
+        rows[start].rendered = "${first[0..width+1]}..."
+    }
+    let edits: Map<u64,Vec<u64>> = Map.new()
+    for index in 0..plan.replace.len() {
+        let e = plan.replace[index]
+        if e.old.len() > 4096 || e.new.len() > 4096 || e.line == 0 || e.line > lines.len() || e.old.is_empty() { return bad("invalid replacement") }
+        let i = e.line-1
+        if rows[i].auto { continue }
+        if rows[i].mark.is_empty() || (rows[i].action != "" && rows[i].action != "replace") || !single_line(e.new) || !single_line(e.old) || !projection(e.old,e.new) { return bad("invalid elision at ${e.line}") }
+        let line = lines[i]
+        let body = line[1..line.len()].clone()
+        let pos = body.find(e.old) ?? body.len()
+        if pos == body.len() || (body.find_from(e.old,pos+1) ?? body.len()) != body.len() { return bad("old must match exactly once") }
+        rows[i].action = "replace"
+        let order = edits.remove(i) ?? []
+        order.push(index)
+        edits.insert(i,move order)
+    }
+    for i in edits.keys_view() {
+        let original = source_body(lines[i])
+        let indexes = edits.get(i) ?? return bad("missing edit")
+        let sorted: Map<u64,u64> = Map.new()
+        let offsets: Vec<u64> = []
+        for index in indexes {
+            let at = original.find(plan.replace[index].old) ?? return bad("missing substring")
+            offsets.push(at)
+            sorted.insert(at,index)
+        }
+        offsets.sort()
+        let rendered = rows[i].mark.clone()
+        let cursor: u64 = 0
+        for at in offsets {
+            if at < cursor { return bad("overlapping replacements") }
+            let edit = plan.replace[sorted.get(at) ?? return bad("unknown replacement")]
+            rendered.push(original[cursor..at])
+            rendered.push(edit.new)
+            cursor = at+edit.old.len()
+        }
+        rendered.push(original[cursor..original.len()])
+        rows[i].rendered = move rendered
+    }
+    guard_imports(lines,mut rows)
+    let issue = validate(lines,rows,pairs)
+    if issue != "" { return bad(issue) }
+    let result = Reading {}
+    let pending = ""
+    let file = ""
+    let visible_hunk = false
+    let in_hunk = false
+    let file_pending = false
+    let endings = diff.split("\n")
+    for i in 0..lines.len() {
+        let s = lines[i]
+        let row = rows[i]
+        if s.starts_with("diff --git ") || (s.starts_with("@@") && !s.starts_with("@@@")) || (in_hunk && row.mark == "" && s.starts_with("--- ")) {
+            if !in_hunk && !file_pending && s.starts_with("diff --git ") { result.text.push(file) }
+            if !in_hunk && file_pending && (file.contains("rename to ") || file.contains("copy to ") || file.contains("Binary files ") || file.contains("old mode ") || file.contains("GIT binary patch")) && s.starts_with("diff --git ") {
+                result.text.push(file)
+                result.visible += 1
+            }
+            if visible_hunk { result.text.push(pending) }
+            pending = ""
+            visible_hunk = false
+            in_hunk = s.starts_with("@@")
+            if !in_hunk {
+                if s.starts_with("diff --git ") { result.files += 1; file_pending = true }
+                file = ""
+            }
+        }
+        if s == "-- " && row.mark == "" && in_hunk {
+            if visible_hunk { result.text.push(pending) }
+            pending = ""
+            file = ""
+            visible_hunk = false
+            in_hunk = false
+        }
+        let changed = row.mark == "+" || row.mark == "-"
+        if changed { result.raw += 1 }
+        if hidden(row) { continue }
+        if row.action == "fold" { result.folds += 1 }
+        if changed {
+            result.kept += 1
+            visible_hunk = true
+            if file_pending { result.visible += 1; file_pending = false }
+            result.text.push(file)
+            file = ""
+        }
+        let content = row.rendered.clone()
+        let end = if row.action == "fold" { fold_end.get(i) ?? i } else { i }
+        if end+1 < lines.len() || diff.ends_with("\n") { content.push(if endings[end].ends_with("\r") { "\r\n" } else { "\n" }) }
+        if in_hunk { pending.push(content) } else { file.push(content) }
+    }
+    if visible_hunk { result.text.push(pending) }
+    if result.raw == 0 || (!in_hunk && file != "") { result.text.push(file) }
+    result
+}

@@ -1,0 +1,30 @@
+namespace meat
+
+pub extern service Http {
+    fn send(url: [u8],auth: [u8],body: [u8],timeout_ms: u64,anthropic: u64,mut output: [u8]) -> i64 = "meat_post";
+}
+
+priv fn post(p: Provider,body: str,timeout: u64,mut buf: std.bytes.Bytes) -> str needs { Http,std.sys.Env,std.sys.Clock } {
+    let key = env(p.key)
+    let auth = ""
+    if key != "" {
+        auth = if p.anth { "x-api-key: $key" } else { "Authorization: Bearer $key" }
+    }
+    let deadline = std.sys.Clock.now()+timeout
+    let limit: u64 = 4194304
+    if buf.len() != limit { buf.resize(limit,0) }
+    let backoff: u64 = 1000000000
+    for attempt in 0..4 {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let ms = (deadline-now+999999)/1000000
+        let n = Http.send(p.url,auth,body,ms,if p.anth { 1 } else { 0 },mut buf.slice_mut(0,limit))
+        if n > 0 && n.to_u64() <= limit {
+            return std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? ""
+        }
+        if n != -1 || attempt == 3 || std.sys.Clock.now()+backoff >= deadline { break }
+        std.sys.Clock.sleep(std.time.millis(backoff.to_i64()/1000000))
+        backoff *= 2
+    }
+    ""
+}

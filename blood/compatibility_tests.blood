@@ -1,0 +1,21 @@
+namespace meat
+
+// The Go tests are the oracle. Run all pairs even when an earlier pair fails.
+test "179 pinned upstream plans" {
+    provide { std.sys.Host } {
+        let corpus = std.sys.Fs.read_text("testdata/upstream.jsonl")?
+        let lines = corpus.lines()
+        assert lines.len() == 179
+        let failures: u64 = 0
+        for i in 0..lines.len() {
+            let c = std.json.Cursor.new(lines[i])
+            let result = apply(c.field("diff")?.as_str()?,parse_plan(raw(c.field("plan")?))?)
+            let ok = c.field("accepted")?.as_bool()?
+            if result.error.is_empty() != ok || (ok && result.text != c.field("expected")?.as_str()?) {
+                std.sys.Stdio.eprintln("case ${i+1} ${field(c,"test")} ${result.error}")
+                failures += 1
+            }
+        }
+        assert failures == 0
+    }
+}

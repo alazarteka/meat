@@ -1,0 +1,14 @@
+.PHONY: build check test
+
+build:
+	mkdir -p bin
+	blood build -o bin/meat
+
+check:
+	blood check
+	blood lint
+
+test: check build
+	blood test --release
+	python3 tests/regression.py
+	python3 tests/integration.py

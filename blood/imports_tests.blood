@@ -1,0 +1,118 @@
+namespace meat
+
+// Adapted from imports_test.go (Bold Software, Apache-2.0).
+
+test "Go import block" {
+    let r = apply("diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@\n+package a\n+\n+import (\n+\t\"fmt\"\n+\talias \"example.com/a\"\n+)\n+\n+func run() { fmt.Println(alias.Value) }\n", Plan { remove:[],fold:[],replace:[] })
+    assert r.error == ""
+    assert r.text.contains("+package a")
+    assert r.text.contains("+func run()")
+    assert !r.text.contains("import (")
+    assert !r.text.contains("\"fmt\"")
+    assert !r.text.contains("\"example.com/a\"")
+    assert !r.text.contains("+)")
+}
+
+test "Python import and multiline from import" {
+    let r = apply("diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@\n+from package.tools import (\n+    first,\n+    second as renamed,\n+)\n+import os, sys\n+\n+value = first(renamed, os.name, sys.version)\n", Plan { remove:[],fold:[],replace:[] })
+    assert r.error == ""
+    assert r.text.contains("+value = first")
+    assert !r.text.contains("from package.tools import")
+    assert !r.text.contains("second as renamed")
+    assert !r.text.contains("import os, sys")
+}
+
+test "JavaScript static import and multiline require" {
+    let r = apply("diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@\n+import {\n+  first,\n+  second,\n+} from \"./tools\";\n+const {\n+  third,\n+} = require(\"./more\");\n+\n+export const value = first(second, third);\n", Plan { remove:[],fold:[],replace:[] })
+    assert r.error == ""
+    assert r.text.contains("+export const value")
+    assert !r.text.contains("import {")
+    assert !r.text.contains("from \"./tools\"")
+    assert !r.text.contains("const {")
+    assert !r.text.contains("require(\"./more\")")
+}
+
+test "Rust use declarations" {
+    let r = apply("diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@\n+use crate::{\n+    first,\n+    second,\n+};\n+pub(crate) use other::Third;\n+\n+fn run() { first(second(), Third); }\n", Plan { remove:[],fold:[],replace:[] })
+    assert r.error == ""
+    assert r.text.contains("+fn run()")
+    assert !r.text.contains("use crate")
+    assert !r.text.contains("pub(crate) use")
+    assert !r.text.contains("+};")
+}
+
+test "C and C++ includes" {
+    let r = apply("diff --git a/a.cpp b/a.cpp\n--- a/a.cpp\n+++ b/a.cpp\n@@\n+#include <vector>\n+# include \"local.h\"\n+\n+int run() { return local_value(); }\n", Plan { remove:[],fold:[],replace:[] })
+    assert r.error == ""
+    assert r.text.contains("+int run()")
+    assert !r.text.contains("#include")
+    assert !r.text.contains("# include \"local.h\"")
+}
+
+test "Java imports" {
+    let r = apply("diff --git a/A.java b/A.java\n--- a/A.java\n+++ b/A.java\n@@\n+package example;\n+import java.util.List;\n+import static java.util.Collections.emptyList;\n+class A { List<String> run() { return emptyList(); } }\n", Plan { remove:[],fold:[],replace:[] })
+    assert r.error == ""
+    assert r.text.contains("+package example")
+    assert r.text.contains("+class A")
+    assert !r.text.contains("import java.util")
+    assert !r.text.contains("import static")
+}
+
+test "Kotlin imports" {
+    let r = apply("diff --git a/A.kt b/A.kt\n--- a/A.kt\n+++ b/A.kt\n@@\n+package example\n+import tools.first\n+import tools.second as renamed\n+fun run() = first(renamed)\n", Plan { remove:[],fold:[],replace:[] })
+    assert r.error == ""
+    assert r.text.contains("+package example")
+    assert r.text.contains("+fun run()")
+    assert !r.text.contains("import tools.first")
+    assert !r.text.contains("import tools.second")
+}
+
+test "JavaScript calls" {
+    let r = apply("diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@\n+require.NoError(t, err);\n+useFeature();\n+using(resource);\n+const middleware = wrap(require(\"morgan\"));\n+app.use(middleware);\n+const {\n+  value,\n+} = source;\n+consume(value);\n+const note = \"we import data from upstream\";\n", Plan { remove:[],fold:[],replace:[] })
+    assert r.error == ""
+    assert r.text.contains("require.NoError")
+    assert r.text.contains("useFeature")
+    assert r.text.contains("using(resource)")
+    assert r.text.contains("wrap(require")
+    assert r.text.contains("app.use")
+    assert r.text.contains("} = source")
+    assert r.text.contains("consume(value)")
+    assert r.text.contains("we import data from upstream")
+}
+
+test "Rust identifiers" {
+    let r = apply("diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@\n+useFeature();\n+using(value);\n+let prose = \"use the imported value\";\n", Plan { remove:[],fold:[],replace:[] })
+    assert r.error == ""
+    assert r.text.contains("useFeature")
+    assert r.text.contains("using(value)")
+    assert r.text.contains("use the imported value")
+}
+
+test "Prose file" {
+    let r = apply("diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@\n+import data from the upstream service before rendering.\n+use feature flags for rollout.\n+#include examples in the guide.\n", Plan { remove:[],fold:[],replace:[] })
+    assert r.error == ""
+    assert r.text.contains("import data")
+    assert r.text.contains("use feature")
+    assert r.text.contains("#include examples")
+}
+
+test "Go incomplete-looking section" {
+    let r = apply("diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -10,0 +11,2 @@ import (\n+work()\n+done()\n", Plan { remove:[],fold:[],replace:[] })
+    assert r.error == ""
+    assert r.text.contains("+work()")
+    assert r.text.contains("+done()")
+}
+
+test "JavaScript complete import section" {
+    let r = apply("diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -10,1 +10,2 @@ import { render } from \"./render\";\n const root = document.body;\n+render(root);\n", Plan { remove:[],fold:[],replace:[] })
+    assert r.error == ""
+    assert r.text.contains(" const root")
+    assert r.text.contains("+render(root)")
+}
+
+test "Rust complete use section" {
+    let r = apply("diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -10,1 +10,2 @@ use crate::{Bar, Baz};\n let value = compute();\n+consume(value);\n", Plan { remove:[],fold:[],replace:[] })
+    assert r.error == ""
+    assert r.text.contains(" let value")
+    assert r.text.contains("+consume(value)")
+}

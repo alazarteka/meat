@@ -1,0 +1,134 @@
+namespace meat
+
+@derive(Copy)
+priv struct Pair { minus: u64, plus: u64, size: u64 }
+
+priv fn source_body(line: str) -> str {
+    if line.is_empty() { return "" }
+    line[1..line.len()].clone()
+}
+
+priv fn identifier(c: u8) -> bool {
+    c >= 128 || c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+priv fn substantive(s: str) -> bool {
+    for i in 0..s.len() { if identifier(s.byte(i)) && s.byte(i) != 95 { return true } }
+    false
+}
+
+priv fn columns(s: str) -> i64 {
+    let n: i64 = 0
+    for i in 0..indent(s) {
+        if s.byte(i) == 9 { n += 8-n%8 } else { n += 1 }
+    }
+    n
+}
+
+priv fn aligned(lines: Vec<str>,rows: Vec<Row>,a: u64,b: u64,delta: i64) -> bool {
+    if rows[a].mark != "-" || rows[b].mark != "+" { return false }
+    let x = source_body(lines[a])
+    let y = source_body(lines[b])
+    x.trim() == y.trim() && (x.trim().is_empty() || columns(x)-columns(y) == delta)
+}
+
+priv fn moves(lines: Vec<str>,rows: Vec<Row>) -> Vec<Pair> {
+    let plus = false
+    let minus = false
+    for row in rows {
+        if row.mark == "+" { plus = true }
+        if row.mark == "-" { minus = true }
+        if plus && minus { break }
+    }
+    if !plus || !minus { return [] }
+    let counts: Map<str,u64> = Map.new()
+    let added: Map<str,u64> = Map.new()
+    let pairs: Vec<Pair> = []
+    for i in 0..lines.len() {
+        if rows[i].mark == "" { continue }
+        let key = source_body(lines[i]).trim()
+        if !substantive(key) { continue }
+        let n = counts.get(key) ?? 0
+        counts.insert(key.clone(),n+1)
+        if rows[i].mark == "+" { added.insert(key.clone(),i) }
+    }
+    let used: Set<u64> = Set.new()
+    let through: u64 = 0
+    for i in 0..lines.len() {
+        if i < through || rows[i].mark != "-" { continue }
+        let key = source_body(lines[i]).trim()
+        if (counts.get(key) ?? 0) != 2 { continue }
+        let j = added.get(key) ?? continue
+        if rows[j].hunk == rows[i].hunk || used.contains(j) { continue }
+        let delta = columns(source_body(lines[i]))-columns(source_body(lines[j]))
+        let a = i
+        let b = j
+        while a > through && b > 0 && aligned(lines,rows,a-1,b-1,delta) { a -= 1; b -= 1 }
+        let n: u64 = 0
+        let total: u64 = 0
+        let meaningful: u64 = 0
+        while a+n < lines.len() && b+n < lines.len() && aligned(lines,rows,a+n,b+n,delta) {
+            let s = source_body(lines[a+n])
+            if substantive(s) { meaningful += 1 }
+            total += s.replace(" ","").replace("\t","").len()
+            n += 1
+        }
+        through = a+n
+        if meaningful < 3 || total < 48 { continue }
+        for k in b..b+n { let _ = used.insert(k) }
+        pairs.push(Pair { minus:a,plus:b,size:n })
+    }
+    pairs
+}
+
+priv fn move_hints(lines: Vec<str>) -> str {
+    let pairs = moves(lines,classify(lines))
+    let hints: Vec<str> = []
+    for pair in pairs {
+        if hints.len() == 12 { hints.push("and ${pairs.len()-12} more"); break }
+        hints.push("-${pair.minus+1}..${pair.minus+pair.size} ↔ +${pair.plus+1}..${pair.plus+pair.size}")
+    }
+    std.text.join(hints,", ")
+}
+
+priv fn hidden(row: Row) -> bool { row.auto || row.action == "remove" || row.action == "hidden" }
+
+priv fn validate(lines: Vec<str>,rows: Vec<Row>,pairs: Vec<Pair>) -> str {
+    for pair in pairs {
+        for k in 0..pair.size {
+            let a = rows[pair.minus+k]
+            let b = rows[pair.plus+k]
+            if a.auto || b.auto { continue }
+            if a.action != b.action || (a.action == "replace" && source_body(a.rendered).trim() != source_body(b.rendered).trim()) {
+                return "asymmetric move on lines ${pair.minus+k+1} and ${pair.plus+k+1}"
+            }
+        }
+    }
+    let problem = framing(lines,rows)
+    if problem != "" { return problem }
+    let missing = false
+    let python = false
+    for i in 0..lines.len() {
+        let s = lines[i]
+        if s.starts_with("diff --git ") { missing = hidden(rows[i]) }
+        if rows[i].mark == "" && (s.starts_with("+++ ") || s.starts_with("--- ")) && hidden(rows[i]) { missing = true }
+        if rows[i].mark == "" || hidden(rows[i]) { continue }
+        if missing || hidden(rows[rows[i].hunk-1]) { return "missing file or hunk header for line ${i+1}" }
+        if rows[i].py { python = true }
+    }
+    if python {
+        for side in ["+","-"] {
+            let issue = python_guard(lines,rows,side)
+            if issue != "" { return issue }
+        }
+    }
+    ""
+}
+
+priv fn suite(s: str) -> bool {
+    if !s.ends_with(":") { return false }
+    for token in ["def ","async ","if ","elif ","else:","for ","class ","while ","try:","except","finally:","with ","match ","case "] {
+        if s.starts_with(token) { return true }
+    }
+    false
+}

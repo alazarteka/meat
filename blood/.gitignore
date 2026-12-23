@@ -1,0 +1,14 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/meat
+/bin/
+
+__pycache__/
+*.py[cod]
+.ruff_cache/

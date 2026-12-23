@@ -1,0 +1,6 @@
+Package {
+    name: "meat"
+    version: "0.2.0"
+    entry: "meat.main"
+    ffi: Ffi { symbols: ["meat_post"], linux: Link { c_sources: ["transport.c"], libs: ["dl", "pthread"] } }
+}

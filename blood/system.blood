@@ -1,0 +1,102 @@
+namespace meat
+
+priv fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+priv fn execute(program: str,args: Vec<str>,timeout: u64) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = timeout
+    let out = std.sys.Process.run(cmd) ?? return ""
+    out.stdout.clone()
+}
+
+priv fn git(args: Vec<str>) -> str needs { std.sys.Process } {
+    execute("git",args,30000000000)
+}
+
+priv fn clip(s: str) -> str {
+    if s.len() <= 16384 { return s.clone() }
+    let end = s.floor_char_boundary(16340)
+    "${s[0..end]}\n[truncated]"
+}
+
+priv fn inspect_repo(root: str,name: str,input: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    if root == "" { return "repository unavailable" }
+    let obj = std.json.Cursor.new(input)
+    let path = obj.str_or("path","") ?? ""
+    let target = std.sys.Fs.resolve("$root/$path") ?? return "invalid path"
+    if path.starts_with("/") || !(target == root || target.starts_with("$root/")) || target.contains("/.git/") { return "path outside source tree" }
+    if name == "grep" {
+        let pattern = obj.str_or("pattern","") ?? ""
+        if pattern == "" { return "missing pattern" }
+        let args: Vec<str> = ["-C",root.clone(),"--literal-pathspecs","grep","-n","-I","-E","-e",pattern.clone(),"--"]
+        if path != "" { args.push(path.clone()) }
+        return clip(git(args))
+    }
+    if name != "read_file" || path == "" { return "unknown tool or missing path" }
+    let data = std.sys.Fs.read_text(target) ?? return "cannot read file"
+    let lines = data.lines()
+    let first = obj.u64_or("start_line",1) ?? 1
+    let last = obj.u64_or("end_line",lines.len()) ?? lines.len()
+    let text = ""
+    for i in 0..lines.len() {
+        if i+1 < first { continue }
+        if i+1 > last || text.len() > 16384 { break }
+        text.push("${i+1}|${lines[i]}\n")
+    }
+    clip(text)
+}
+
+priv fn gateway(anth: bool) -> str needs { std.sys.Process,std.sys.Fs } {
+    if !(std.sys.Fs.exists("/exe.dev") ?? false) { return "" }
+    let reply = execute("curl",["-q","-fsS","https://reflection.int.exe.xyz/integrations"],5000000000)
+    let items = std.json.Cursor.new(reply).field("integrations") ?? return ""
+    while true {
+        let .Some(item) = items.next_elem() ?? .None else { break }
+        if (item.str_or("type","") ?? "") != "llm" { continue }
+        let name = item.str_or("name","") ?? ""
+        if name.is_empty() || name.contains("/") { continue }
+        let team = if item.bool_or("team",false) ?? false { ".team" } else { "" }
+        let vendor = if anth { "anthropic" } else { "openai" }
+        return "https://$name$team.int.exe.xyz/$vendor"
+    }
+    ""
+}
+
+priv struct Provider { url: str, anth: bool, key: str, model: str }
+
+priv fn provider(model: str) -> Provider needs { std.sys.Env,std.sys.Process,std.sys.Fs } {
+    let anth = model.starts_with("claude-") || model.starts_with("anthropic/claude-")
+    let prefix = if anth { "ANTHROPIC" } else { "OPENAI" }
+    let key = "${prefix}_API_KEY"
+    let base = env("${prefix}_BASE_URL")
+    if base == "" && env(key) == "" { base = gateway(anth) }
+    if base == "" && env(key) != "" { base = if anth { "https://api.anthropic.com" } else { "https://api.openai.com" } }
+    while base.ends_with("/") { base = base[0..base.len()-1].clone() }
+    if base != "" {
+        if !base.ends_with("/v1") { base.push("/v1") }
+        base.push(if anth { "/messages" } else { "/responses" })
+    }
+    Provider { url: move base, anth: anth, key: move key, model: model.replace("anthropic/","") }
+}
+
+
+test "repository tools refuse traversal" {
+    provide { std.sys.Host } {
+        assert inspect_repo("/tmp","read_file","{\"path\":\"../etc/passwd\"}") == "path outside source tree"
+    }
+}
+
+// Piped patches often arrive outside a checkout. Avoid spawning Git when
+// no parent could be a worktree. Git remains authoritative for worktrees,
+// discovery boundaries and explicit environment overrides.
+priv fn repo_root() -> str needs { std.sys.Env,std.sys.Fs,std.sys.Process } {
+    if env("GIT_DIR") == "" && env("GIT_WORK_TREE") == "" {
+        let path = std.sys.Fs.resolve(".") ?? ""
+        while path != "" {
+            if std.sys.Fs.exists("$path/.git") ?? true { break }
+            path = std.path.parent(path) ?? return ""
+        }
+    }
+    git(["rev-parse","--show-toplevel"]).trim()
+}

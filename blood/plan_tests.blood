@@ -1,0 +1,35 @@
+namespace meat
+
+test "source projections" {
+    assert projection("prefix middle suffix","prefix ... suffix")
+    assert !projection("if !allowed","if allowed")
+    assert !projection("x","....")
+    assert !projection("user","user...")
+}
+
+test "golden django-526b1b414d8e" {
+    provide { std.sys.Host } {
+        let plan = std.json.decode<Plan>(std.sys.Fs.read_text("../meat/testdata/python/django-526b1b414d8e.plan.json")?)?
+        let result = apply(std.sys.Fs.read_text("../meat/testdata/python/django-526b1b414d8e.diff")?,plan)
+        if result.error != "" { std.sys.Stdio.eprintln(result.error) }
+        assert result.text == std.sys.Fs.read_text("../meat/testdata/python/django-526b1b414d8e.golden.diff")?
+    }
+}
+
+test "golden flask-c17f37939073" {
+    provide { std.sys.Host } {
+        let plan = std.json.decode<Plan>(std.sys.Fs.read_text("../meat/testdata/python/flask-c17f37939073.plan.json")?)?
+        let result = apply(std.sys.Fs.read_text("../meat/testdata/python/flask-c17f37939073.diff")?,plan)
+        if result.error != "" { std.sys.Stdio.eprintln(result.error) }
+        assert result.text == std.sys.Fs.read_text("../meat/testdata/python/flask-c17f37939073.golden.diff")?
+    }
+}
+
+test "golden pytest-b4e846616cbb" {
+    provide { std.sys.Host } {
+        let plan = std.json.decode<Plan>(std.sys.Fs.read_text("../meat/testdata/python/pytest-b4e846616cbb.plan.json")?)?
+        let result = apply(std.sys.Fs.read_text("../meat/testdata/python/pytest-b4e846616cbb.diff")?,plan)
+        if result.error != "" { std.sys.Stdio.eprintln(result.error) }
+        assert result.text == std.sys.Fs.read_text("../meat/testdata/python/pytest-b4e846616cbb.golden.diff")?
+    }
+}

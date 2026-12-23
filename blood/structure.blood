@@ -1,0 +1,106 @@
+namespace meat
+
+priv fn single_line(s: str) -> bool {
+    for c in s.chars() {
+        if (c < 32 && c != 9) || (c >= 127 && c <= 159) || c == 8232 || c == 8233 { return false }
+    }
+    true
+}
+
+priv fn framing(lines: Vec<str>,rows: Vec<Row>) -> str {
+    let start: u64 = 0
+    let changed = false
+    let imports = false
+    let has_source = false
+    let file: u64 = 0
+    let file_imports = false
+    let file_content = false
+    for i in 0..=lines.len() {
+        let line = if i == lines.len() { "" } else { lines[i].clone() }
+        let boundary = i == lines.len() || line.starts_with("diff --git ")
+        if boundary || (line.starts_with("@@") && !line.starts_with("@@@")) {
+            if start > 0 && !imports && has_source && !changed && !hidden(rows[start-1]) {
+                return "remove the complete empty hunk starting at $start"
+            }
+            if boundary {
+                if file > 0 && !file_imports && !file_content && !hidden(rows[file-1]) { return "empty file header at $file" }
+                file = i+1
+                file_imports = false
+                file_content = false
+            }
+            start = if boundary { 0 } else { i+1 }
+            imports = false
+            changed = false
+            has_source = false
+            continue
+        }
+        let row = rows[i]
+        if row.mark == "+" || row.mark == "-" {
+            has_source = true
+            if row.auto { imports = true; file_imports = true }
+            if !hidden(row) { changed = true; file_content = true }
+        }
+        if row.mark != "" { continue }
+        if line.starts_with("\\ No newline") && !hidden(row) && (i == 0 || hidden(rows[i-1])) {
+            return "no-newline marker has no source line"
+        }
+        if (file > 0 && (line.starts_with("rename from ") || line.starts_with("copy from "))) || line.starts_with("--- ") {
+            if i+1 >= lines.len() || hidden(row) != hidden(rows[i+1]) { return "unpaired metadata on line ${i+1}" }
+        }
+        if !hidden(row) && !line.starts_with("index ") && !line.starts_with("--- ") && !line.starts_with("+++ ") && line != "" { file_content = true }
+    }
+    ""
+}
+
+test "disjoint original coordinates and CRLF" {
+    let p = Plan { remove:[],fold:[],replace:[Edit {line:3,old:"user",new:"u..."},Edit {line:3,old:"name",new:"..."}] }
+    let s = "diff --git a/a b/a\r\n@@\r\n+send(name, user)"
+    assert apply(s,p).text == "diff --git a/a b/a\r\n@@\r\n+send(..., u...)"
+    p.replace.push(Edit {line:3,old:"name, user",new:"..."})
+    assert apply(s,p).error != ""
+}
+
+test "no invented text or orphaned context" {
+    let s = "diff --git a/a b/a\n@@\n context\n+safe()\n"
+    let p = Plan { remove:[],fold:[],replace:[Edit {line:4,old:"safe()",new:"danger()"}] }
+    assert apply(s,p).error != ""
+    p.replace = []
+    p.remove = [Span {start_line:4,end_line:4}]
+    assert apply(s,p).error != ""
+    p.remove = [Span {start_line:1,end_line:4}]
+    assert apply(s,p).text == ""
+}
+
+test "move treatment must match" {
+    let s = "diff --git a/a b/a\n@@\n-first = prepare(source)\n-second = transform(first)\n-publish_result(second)\n-old()\n@@\n+first = prepare(source)\n+second = transform(first)\n+publish_result(second)\n+new()\n"
+    assert move_hints(s.lines()).contains("-3..5")
+    let p = Plan { remove:[],replace:[],fold:[Span {start_line:3,end_line:5}] }
+    assert apply(s,p).error.contains("asymmetric")
+    p.fold.push(Span {start_line:8,end_line:10})
+    assert apply(s,p).error == ""
+}
+
+test "Python suite body and required definition" {
+    let s = "diff --git a/a.py b/a.py\n@@\n+tests = [\n+    (1, True),\n+    (2, False),\n+]\n+for value, expected in tests:\n+    assert check(value) is expected\n"
+    let p = Plan { remove:[],replace:[],fold:[Span {start_line:3,end_line:6}] }
+    assert apply(s,p).error.contains("definition")
+    p.fold = []
+    p.remove = [Span {start_line:8,end_line:8}]
+    assert apply(s,p).error.contains("suite")
+}
+
+priv fn unsupported(diff: str) -> str {
+    let patch = false
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") || line.starts_with("--- ") { patch = true }
+        if line.starts_with("diff --cc ") || line.starts_with("diff --combined ") || (patch && line.starts_with("@@@")) {
+            return "combined diffs are unsupported, use a first-parent or two-tree diff"
+        }
+    }
+    ""
+}
+
+test "combined diffs fail before dispatch" {
+    assert unsupported("diff --cc file\n@@@\n") != ""
+    assert unsupported("@@@ commit prose\ndiff --git a/b b/b\n@@\n+ok\n") == ""
+}

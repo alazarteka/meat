@@ -1,0 +1,66 @@
+namespace meat
+
+priv fn guard_imports(lines: Vec<str>,mut rows: Vec<Row>) {
+    for i in 0..lines.len() {
+        if !rows[i].py || rows[i].mark == "-" || hidden(rows[i]) { continue }
+        let text = source_body(lines[i]).trim()
+        if !suite(text) { continue }
+        let j = i+1
+        if j >= lines.len() || !rows[j].auto || rows[j].mark == "-" { continue }
+        while j < lines.len() && rows[j].hunk == rows[i].hunk && hidden(rows[j]) { j += 1 }
+        if j == i+1 { continue }
+        let depth = indent(source_body(lines[i]))
+        if j < lines.len() && rows[j].hunk == rows[i].hunk && indent(source_body(lines[j])) > depth { continue }
+        if text == "if TYPE_CHECKING:" || text == "if typing.TYPE_CHECKING:" { rows[i].auto = true; continue }
+        if text == "try:" && j+1 < lines.len() && source_body(lines[j]).trim().starts_with("except ImportError") && rows[j+1].auto {
+            let k = j+1
+            while k < lines.len() && rows[k].auto { k += 1 }
+            if k == lines.len() || indent(source_body(lines[k])) <= depth {
+                rows[i].auto = true
+                rows[j].auto = true
+                continue
+            }
+        }
+        let body = lines[i+1]
+        let width = indent(source_body(body))
+        rows[i+1].auto = false
+        rows[i+1].action = "placeholder"
+        rows[i+1].rendered = "${body[0..width+1]}..."
+    }
+}
+
+test "mixed Python guard retains shape" {
+    let diff = "diff --git a/a.py b/a.py\n@@\n+try:\n+    import fast_json\n+except ImportError:\n+    fast_json = None\n+value = fast_json\n"
+    let r = apply(diff,Plan { remove:[],fold:[],replace:[] })
+    assert r.text.contains("+try:\n+    ...\n+except ImportError:")
+}
+
+// A newly added package clause and blank lines may only frame imports.
+// Never discard a package rename or change in a two-sided hunk.
+priv fn import_framing(lines: Vec<str>,mut rows: Vec<Row>) {
+    let i: u64 = 0
+    while i < rows.len() {
+        let h = rows[i].hunk
+        if h == 0 { i += 1; continue }
+        let begin = i
+        let side = ""
+        let imports = false
+        let framing_only = true
+        while i < rows.len() && rows[i].hunk == h {
+            let mark = rows[i].mark
+            if mark != " " {
+                if side != "" && side != mark { framing_only = false }
+                side = mark.clone()
+                if rows[i].auto { imports = true }
+                else {
+                    let body = source_body(lines[i]).trim()
+                    if body != "" && !body.starts_with("package ") { framing_only = false }
+                }
+            }
+            i += 1
+        }
+        if framing_only && imports {
+            for j in begin..i { if rows[j].mark != " " { rows[j].auto = true } }
+        }
+    }
+}

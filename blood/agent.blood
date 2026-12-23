@@ -1,0 +1,139 @@
+namespace meat
+
+priv fn quote(s: str) -> str { std.json.encode(s) }
+priv fn raw(c: std.json.Cursor) -> str { std.text.from_utf8_slice(c.raw() ?? return "") ?? "" }
+priv fn field(c: std.json.Cursor,key: str) -> str { c.str_or(key,"") ?? "" }
+
+priv fn prompt(diff: str,tools: bool) -> str {
+    let lines = diff.lines()
+    let width = std.text.show(lines.len()).len()
+    let out = user_prompt_intro()
+    out.push(user_prompt_imports())
+    let hints = move_hints(lines)
+    if hints != "" { out.push(user_prompt_moves().replace("%s",hints)) }
+    out.push(if tools { user_prompt_tools() } else { user_prompt_no_tools() })
+    out.push(user_prompt_protocol())
+    for i in 0..lines.len() {
+        let n = std.text.show(i+1)
+        for _ in n.len()..width { out.push(" ") }
+        out.push("$n|${lines[i]}\n")
+    }
+    out.push("```\n")
+    out
+}
+
+priv fn request(p: Provider,history: Vec<str>,tools: bool) -> str {
+    let msgs = std.text.join(history,",")
+    let base = "{\"model\":${quote(p.model)},\"tools\":"
+    if p.anth {
+        base.push(if tools { claude_tools() } else { claude_basic() })
+        base.push(",\"system\":${quote(rubric())},\"max_tokens\":16384,\"messages\":[$msgs]}")
+    } else {
+        base.push(if tools { openai_tools() } else { openai_basic() })
+        base.push(",\"instructions\":${quote(rubric())},\"max_output_tokens\":32768,\"reasoning\":{\"effort\":\"medium\"},\"store\":false,\"include\":[\"reasoning.encrypted_content\"],\"stream\":true,\"input\":[$msgs]}")
+    }
+    base
+}
+
+priv fn unpack(reply: str) -> str {
+    if reply.trim().starts_with("{") { return reply.clone() }
+    let items: Vec<str> = []
+    for line in reply.lines() {
+        if !line.starts_with("data:") { continue }
+        let c = std.json.Cursor.new(line[5..line.len()])
+        let kind = field(c,"type")
+        if kind == "response.output_item.done" { items.push(raw(c.field("item") ?? return "")) }
+        if kind == "response.completed" {
+            let response = c.field("response") ?? return ""
+            let body = raw(response)
+            if !items.is_empty() && (try (response.field("output") ?? response).index(0)).is_err() {
+                let usage = raw(response.field("usage") ?? response)
+                return "{\"output\":[${std.text.join(items,",")}],\"usage\":$usage}"
+            }
+            return body
+        }
+    }
+    ""
+}
+
+priv fn parse_plan(input: str) -> Plan fails { std.json.Bad } {
+    let c = std.json.Cursor.new(input)
+    Plan { remove: c.field("remove")?.decode<Vec<Span>>()?, replace: c.field("replace")?.decode<Vec<Edit>>()?, fold: c.field("fold")?.decode<Vec<Span>>()? }
+}
+
+priv fn high(r: Reading) -> bool {
+    r.raw >= 40 && r.kept >= 20 && (r.kept >= 80 || r.kept*100 >= r.raw*45)
+}
+
+priv struct Answer {
+    reading: Reading = Reading {}, summary: str = "", input: u64 = 0, output: u64 = 0
+}
+
+priv struct Invocation { name: str, input: str }
+
+priv fn handle(mut best: Answer,root: str,diff: str,call: Invocation) -> str needs { std.sys.Process,std.sys.Fs } {
+    let name = call.name
+    let input = call.input
+    if name != "submit" && name != "preview_plan" { return inspect_repo(root,name,input) }
+    let plan = parse_plan(input) ?? return "invalid plan, include remove, replace and fold arrays"
+    let r = apply(diff,plan)
+    if r.error != "" { return "invalid plan: ${r.error}" }
+    if name == "submit" {
+        let summary = field(std.json.Cursor.new(input),"summary")
+        if summary.trim() == "" || summary.len() > 500 || !single_line(summary) { return "invalid summary" }
+        best.summary = summary.clone()
+        best.reading = r.clone()
+    }
+    let pressure = if high(r) { "High retention. Reconsider repetition and boilerplate once. Preserve uncertain behavior." } else { "Acceptable. Preserve uncertain behavior." }
+    clip("Valid source-derived plan.\nRetention: ${r.kept}/${r.raw} visible changed rows, ${r.folds} folds, ${r.visible}/${r.files} files.\n$pressure\n${r.text}")
+}
+
+priv fn user_message(s: str) -> str { "{\"role\":\"user\",\"content\":${quote(s)}}" }
+
+priv fn ask(p: Provider,root: str,diff: str,interactive: bool) -> Answer needs { Http, std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio } {
+    let history: Vec<str> = [user_message(prompt(diff,root != ""))]
+    let response_buf = std.bytes.Bytes.new()
+    let best = Answer {}
+    let deadline = std.sys.Clock.now()+240000000000
+    for turn in 0..24 {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        if interactive { std.sys.Stdio.eprintln("meat: ${p.model}, turn ${turn+1}") }
+        let reply = unpack(post(p,request(p,history,root != ""),deadline-now,mut response_buf))
+        if reply == "" { break }
+        let c = std.json.Cursor.new(reply)
+        if field(c,"stop_reason") == "max_tokens" || field(c,"status") == "incomplete" { break }
+        if (try c.field("usage")) is .Ok(u) {
+            best.input += u.u64_or("input_tokens",0) ?? 0
+            best.output += u.u64_or("output_tokens",0) ?? 0
+        }
+        let items = c.field(if p.anth { "content" } else { "output" }) ?? break
+        if p.anth { history.push("{\"role\":\"assistant\",\"content\":${raw(items)}}") }
+        let replies: Vec<str> = []
+        let refining = best.summary != ""
+        while true {
+            let .Some(item) = items.next_elem() ?? .None else { break }
+            let kind = field(item,"type")
+            if !p.anth { history.push(raw(item)) }
+            if kind != "function_call" && kind != "tool_use" { continue }
+            let id = quote(field(item,if p.anth { "id" } else { "call_id" }))
+            let args = if p.anth { raw(item.field("input") ?? break) } else { field(item,"arguments") }
+            let result = quote(handle(mut best,root,diff,Invocation {name:field(item,"name"),input:move args}))
+            if p.anth { replies.push("{\"type\":\"tool_result\",\"tool_use_id\":$id,\"content\":$result}") }
+            else { replies.push("{\"type\":\"function_call_output\",\"call_id\":$id,\"output\":$result}") }
+        }
+        if refining || (best.summary != "" && !high(best.reading)) { return best }
+        if replies.is_empty() { history.push(user_message(no_tool_call_nudge())) }
+        else if p.anth { history.push("{\"role\":\"user\",\"content\":[${std.text.join(replies,",")}]}" ) }
+        else { for msg in replies { history.push(msg.clone()) } }
+    }
+    if best.summary == "" { best.reading.error = "provider request failed or no valid submission before limit" }
+    best
+}
+
+test "provider round trip parsing" {
+    let reply = unpack("data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n")
+    assert reply == "{\"output\":[]}"
+    let p = parse_plan("{\"remove\":[],\"replace\":[],\"fold\":[],\"summary\":\"ok\"}")?
+    assert p.fold.is_empty()
+}
