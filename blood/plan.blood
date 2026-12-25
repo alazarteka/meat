@@ -53,7 +53,16 @@ priv fn import_names(s: str) -> bool {
     true
 }
 
-priv fn code_part(s: str) -> str { s.split("#")[0].trim() }
+// Drops a trailing # comment. A # inside quotes, as in require('#config'), stays.
+priv fn code_part(s: str) -> str {
+    let code = ""
+    for part in s.split("#") {
+        code.push(part)
+        if code.split("'").len()%2 == 1 && code.split("\"").len()%2 == 1 { break }
+        code.push("#")
+    }
+    code.trim()
+}
 
 // Nothing may follow a require but a property. A call does work.
 priv fn plain_require(s: str) -> bool {
