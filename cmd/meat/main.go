@@ -59,7 +59,9 @@ prints the abridged diff plus a one-line summary.
 Results are cached under ~/.meat keyed by the SHA of (rubric/compiler protocol +
 model + diff contents), so re-running on an unchanged diff is instant; editing
 the diff, switching models, or upgrading meat's rubric or compiler invariants
-recomputes.
+recomputes. Commit ids, dates and blob ids don't count as contents, so a rebase
+or amend that leaves the change and message identical stays cached, even though
+the code around the change may have moved on; use -no-cache to judge it afresh.
 
 On an interactive terminal the diff is colored and paged like git show (using
 your git pager and color.diff config); piped/redirected output stays plain.
@@ -189,14 +191,15 @@ type runOpts struct {
 	stderr io.Writer
 }
 
-// run is the cache-aware core: look up by SHA of (model + diff); on a hit,
+// run is the cache-aware core: look up by SHA of (model + masked diff); on a hit,
 // print and return without touching opts.compute (so cache hits are instant and
 // need no credentials); on a miss, compute, store, and print. -no-cache skips
 // the read but still writes through.
 func run(ctx context.Context, o runOpts) error {
-	key := cacheKey(o.diff, o.model, o.rubric)
+	masked, volatile := maskVolatile(o.diff)
+	key := cacheKey(masked, o.model, o.rubric)
 	if !o.noCache {
-		if res, ok := cacheLoad(o.cacheDir, key); ok {
+		if res, ok := cacheLoad(o.cacheDir, key, volatile...); ok {
 			o.render(res)
 			fmt.Fprintf(o.stderr, "\nmeat: cached (sha %s)\n", key[:12])
 			return nil
@@ -210,7 +213,7 @@ func run(ctx context.Context, o runOpts) error {
 	}
 	elapsed := time.Since(start).Round(100 * time.Millisecond)
 
-	cacheStore(o.cacheDir, key, res)
+	cacheStore(o.cacheDir, key, res, volatile...)
 
 	o.render(res)
 	fmt.Fprintf(o.stderr, "\nmeat: tokens in=%d out=%d in %s\n", res.InputTokens, res.OutputTokens, elapsed)

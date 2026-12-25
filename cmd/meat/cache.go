@@ -28,6 +28,12 @@ func cacheDir() string {
 // rubric/compiler protocol (via its hash) — so editing the diff, switching
 // models, or upgrading either model guidance or a hard compiler invariant
 // misses the cache and recomputes, while an identical re-run hits.
+//
+// run passes the diff through maskVolatile first, so a rebase or amend that
+// leaves the change identical hits too. The surrounding tree, which the agent
+// may consult through read_file/grep, has never been part of the key; a rebase
+// makes it likelier that the tree has moved, so a hit can reflect judgement
+// formed against an older one. -no-cache recomputes.
 func cacheKey(diff, model, rubric string) string {
 	h := sha256.New()
 	// NUL separators keep field boundaries unambiguous: a NUL can't appear in
@@ -40,10 +46,19 @@ func cacheKey(diff, model, rubric string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// cacheEntry is the stored form: the Result's own fields plus the volatile
+// lines (see maskVolatile) of the diff it was computed from.
+type cacheEntry struct {
+	meat.Result
+	Volatile []string `json:"volatile,omitempty"`
+}
+
 // cacheLoad returns a cached result for the key, and whether one was found. A
 // missing or unreadable/corrupt entry is treated as a miss (caching is a
-// best-effort optimization, never a hard dependency).
-func cacheLoad(dir, key string) (*meat.Result, bool) {
+// best-effort optimization, never a hard dependency). volatile holds the current
+// diff's volatile lines, which replace the stored ones in the result; an entry
+// where that can't be done safely is a miss too.
+func cacheLoad(dir, key string, volatile ...string) (*meat.Result, bool) {
 	if dir == "" {
 		return nil, false
 	}
@@ -51,23 +66,29 @@ func cacheLoad(dir, key string) (*meat.Result, bool) {
 	if err != nil {
 		return nil, false
 	}
-	var res meat.Result
-	if err := json.Unmarshal(data, &res); err != nil {
+	var e cacheEntry
+	if err := json.Unmarshal(data, &e); err != nil {
 		return nil, false
 	}
-	return &res, true
+	smart, ok := restoreVolatile(e.SmartDiff, e.Summary, e.Volatile, volatile)
+	if !ok {
+		return nil, false
+	}
+	e.SmartDiff = smart
+	return &e.Result, true
 }
 
-// cacheStore writes a result for the key. Failures are silently ignored: a
+// cacheStore writes a result for the key, along with the volatile lines of the
+// diff it came from. Failures are silently ignored: a
 // machine that can't write the cache should still print its answer.
-func cacheStore(dir, key string, res *meat.Result) {
+func cacheStore(dir, key string, res *meat.Result, volatile ...string) {
 	if dir == "" {
 		return
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return
 	}
-	data, err := json.Marshal(res)
+	data, err := json.Marshal(cacheEntry{Result: *res, Volatile: volatile})
 	if err != nil {
 		return
 	}
