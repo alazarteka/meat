@@ -4,7 +4,7 @@ A CLI for reading Git diffs. It began as a port of the [Go version](https://gith
 
 ## Build
 
-Tested on Linux. The code also has what macOS needs, but Blood meat is untested there.
+Every pull request is tested on Linux. macOS is not tested regularly. All tests passed on macOS 15 with Apple silicon on 2026-12-25.
 
 Install [Blood 0.0.22](https://github.com/anomalyco/blood#get-started), Clang 16 or newer, Make, Git and libcurl development headers (7.85+). On Debian, the libcurl package is `libcurl4-openssl-dev`. macOS already has libcurl. Online requests load the system copy. Optional exe.dev gateway discovery also uses the curl CLI.
 

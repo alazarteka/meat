@@ -11,7 +11,7 @@ It shows you the meat.
 
 ## Install
 
-meat is written in [Blood](https://github.com/anomalyco/blood) and tested on Linux. It should also build on macOS, but nobody has tested that yet. Install Blood 0.0.22, Clang 16 or newer, Make and Git (on Linux also libcurl), then:
+meat is written in [Blood](https://github.com/anomalyco/blood) and runs on Linux and macOS. Install Blood 0.0.22, Clang 16 or newer, Make and Git (on Linux also libcurl), then:
 
 ```
 git clone https://github.com/alazarteka/meat
