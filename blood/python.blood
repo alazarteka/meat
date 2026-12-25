@@ -92,6 +92,8 @@ priv fn anchor_issue(lines: Vec<str>,rows: Vec<Row>,start: u64,decorator: bool) 
         if rows[i].mark == "-" { continue }
         let body = source_body(lines[i])
         let text = body.trim()
+        // A fold stays visible as "..." even when it starts on a comment.
+        if complete && !decorator && !removed && rows[i].action == "fold" && indent(source_body(rows[i].rendered)) > level { return "" }
         if text == "" || text.starts_with("#") { continue }
         if !complete {
             let lex = scan_python(body,0)
@@ -143,6 +145,28 @@ priv fn balanced_region(lines: Vec<str>,rows: Vec<Row>,first: u64,side: str,inhe
     triple == 0 && valid_depth && depth == 0
 }
 
+// Strings are already gone from code, so x = "abc" arrives as "x =".
+priv fn assigned(code: str) -> str {
+    let end = code.find(" = ") ?? code.len()
+    if end == code.len() {
+        if !code.ends_with(" =") { return "" }
+        end -= 2
+    }
+    let target = code[0..end].trim()
+    if target.contains(" ") || target.contains("[") { "" } else { target.clone() }
+}
+
+// The first name in code that defs holds. a.b.c uses a, a.b and a.b.c.
+priv fn used_name(code: str,defs: Set<str>) -> str {
+    let start: u64 = 0
+    for j in 0..=code.len() {
+        if j < code.len() && identifier(code.byte(j)) { continue }
+        if start < j && defs.contains(code[start..j]) { return code[start..j].clone() }
+        if j == code.len() || code.byte(j) != 46 { start = j+1 }
+    }
+    ""
+}
+
 priv fn python_guard(lines: Vec<str>,rows: Vec<Row>,side: str) -> str {
     let defs: Set<str> = Set.new()
     let triple: u8 = 0
@@ -185,23 +209,23 @@ priv fn python_guard(lines: Vec<str>,rows: Vec<Row>,side: str) -> str {
             let issue = anchor_issue(lines,rows,i,clean.starts_with("@"))
             if issue != "" { return issue }
         }
-        let eq = clean.find(" = ") ?? clean.len()
-        if eq < clean.len() {
-            let key = clean[0..eq].trim()
-            if !key.contains(" ") && !key.contains("[") {
-                if omit { let _ = defs.insert(key.clone()) } else { let _ = defs.remove(key) }
-            }
+        let target = assigned(clean)
+        if omit {
+            if target != "" { let _ = defs.insert(target) }
+            continue
         }
-        if !omit && defs.len() > 0 {
-            let src = if row.action == "replace" { scan_python(source_body(row.rendered),before).code } else { clean.clone() }
-            let start: u64 = 0
-            for j in 0..=src.len() {
-                if j == src.len() || !(identifier(src.byte(j)) || src.byte(j) == 46) {
-                    if start < j && defs.contains(src[start..j]) { return "hides definition ${src[start..j]} used on line ${i+1}" }
-                    start = j+1
-                }
-            }
+        if defs.len() == 0 { continue }
+        let src = if row.action == "replace" { scan_python(source_body(row.rendered),before).code } else { clean.clone() }
+        // Assigning to a name is not a use of it, but x.attr = 1 uses x.
+        let assigning = target != "" && src.starts_with(target)
+        let from = if assigning { target.len() } else { 0 }
+        let name = used_name(src[from..src.len()],defs)
+        if name == "" && assigning {
+            let dot = target.find(".") ?? 0
+            if dot > 0 { name = used_name(target[0..dot],defs) }
         }
+        if name != "" { return "hides definition $name used on line ${i+1}" }
+        if target != "" { let _ = defs.remove(target) }
     }
 
     ""
