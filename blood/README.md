@@ -2,7 +2,9 @@
 
 A CLI for reading Git diffs. It began as a port of the [Go version](https://github.com/alazarteka/meat/tree/f39f41dfe7b5b37a12b35fdfbaecc7e779855bd3), which it has replaced. The model selects original lines to hide, fold or shorten. Blood validates the edits and renders the result. An abridged diff can omit important behavior and has stale hunk counts. Keep the full diff available during review.
 
-## Build on macOS or Linux
+## Build
+
+Tested on Linux. The code also has what macOS needs, but Blood meat is untested there.
 
 Install [Blood 0.0.22](https://github.com/anomalyco/blood#get-started), Clang 16 or newer, Make, Git and libcurl development headers (7.85+). On Debian, the libcurl package is `libcurl4-openssl-dev`. macOS already has libcurl. Online requests load the system copy. Optional exe.dev gateway discovery also uses the curl CLI.
 
