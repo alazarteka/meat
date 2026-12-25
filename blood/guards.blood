@@ -97,36 +97,49 @@ priv fn move_hints(pairs: Vec<Pair>) -> str {
 
 priv fn hidden(row: Row) -> bool { row.auto || row.action == "remove" || row.action == "hidden" }
 
-priv fn validate(lines: Vec<str>,mut rows: Vec<Row>,pairs: Vec<Pair>) -> str {
-    for pair in pairs {
-        for k in 0..pair.size {
-            let a = rows[pair.minus+k]
-            let b = rows[pair.plus+k]
-            if a.auto || b.auto { continue }
-            if a.action != b.action || (a.action == "replace" && source_body(a.rendered).trim() != source_body(b.rendered).trim()) {
-                return "asymmetric move on lines ${pair.minus+k+1} and ${pair.plus+k+1}"
-            }
-        }
+priv fn treatment(row: Row) -> str {
+    if row.action == "remove" { "removed" } else if row.action == "hidden" || row.action == "fold" { "folded" } else if row.action == "replace" { "shortened" } else { "kept" }
+}
+
+// One problem for each run of rows that the two sides treat differently.
+priv fn asymmetric(rows: Vec<Row>,pair: Pair,mut problems: Vec<str>) {
+    let last = ""
+    for k in 0..pair.size {
+        let a = rows[pair.minus+k]
+        let b = rows[pair.plus+k]
+        if a.auto || b.auto || (a.action == b.action && (a.action != "replace" || source_body(a.rendered).trim() == source_body(b.rendered).trim())) { last = ""; continue }
+        let was = treatment(a)
+        let now = treatment(b)
+        let detail = if was == now { "are $was differently" } else { "are $was and $now" }
+        if detail == last { continue }
+        problems.push("asymmetric move: lines ${pair.minus+1}-${pair.minus+pair.size} moved to ${pair.plus+1}-${pair.plus+pair.size}, but lines ${pair.minus+k+1} and ${pair.plus+k+1} $detail. Keep, remove, fold or shorten both sides identically, including fold boundaries")
+        last = move detail
     }
-    let problem = framing(lines,rows)
-    if problem != "" { return problem }
+}
+
+priv fn validate(lines: Vec<str>,mut rows: Vec<Row>,pairs: Vec<Pair>,mut problems: Vec<str>) {
+    for pair in pairs { asymmetric(rows,pair,mut problems) }
+    framing(lines,rows,mut problems)
     let missing = false
     let python = false
+    let reported: u64 = 0
     for i in 0..lines.len() {
         let s = lines[i]
         if s.starts_with("diff --git ") { missing = hidden(rows[i]) }
         if rows[i].mark == "" && (s.starts_with("+++ ") || s.starts_with("--- ")) && hidden(rows[i]) { missing = true }
         if rows[i].mark == "" || hidden(rows[i]) { continue }
-        if missing || hidden(rows[rows[i].hunk-1]) { return "missing file or hunk header for line ${i+1}" }
+        if (missing || hidden(rows[rows[i].hunk-1])) && reported != rows[i].hunk {
+            problems.push("missing file or hunk header for line ${i+1}, keep the headers of every hunk that keeps a line")
+            reported = rows[i].hunk
+        }
         if rows[i].py { python = true }
     }
     if python {
         for side in ["+","-"] {
             let issue = python_guard(lines,mut rows,side)
-            if issue != "" { return issue }
+            if issue != "" && !problems.contains(issue) { problems.push(move issue) }
         }
     }
-    ""
 }
 
 priv fn suite(s: str) -> bool {

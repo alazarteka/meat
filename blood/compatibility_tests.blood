@@ -9,7 +9,7 @@ test "179 pinned upstream plans" {
         let failures: u64 = 0
         for i in 0..lines.len() {
             let c = std.json.Cursor.new(lines[i])
-            let result = apply(c.field("diff")?.as_str()?,parse_plan(raw(c.field("plan")?))?)
+            let result = apply(c.field("diff")?.as_str()?,parse_plan(raw(c.field("plan")?)).plan)
             let ok = c.field("accepted")?.as_bool()?
             if result.error.is_empty() != ok || (ok && result.text != c.field("expected")?.as_str()?) {
                 std.sys.Stdio.eprintln("case ${i+1} ${field(c,"test")} ${result.error}")

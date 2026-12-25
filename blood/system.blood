@@ -14,53 +14,72 @@ priv fn git(args: Vec<str>) -> str needs { std.sys.Process } {
     execute("git",args,30000000000)
 }
 
+// Bounds what one tool result can add to every later request.
 priv fn clip(s: str) -> str {
     if s.len() <= 16384 { return s.clone() }
-    let end = s.floor_char_boundary(16340)
-    "${s[0..end]}\n[truncated]"
+    "${s[0..s.floor_char_boundary(16384)]}\n... (truncated, ${s.len()} total bytes)"
 }
 
-priv fn inspect_repo(root: str,name: str,input: str) -> str needs { std.sys.Process, std.sys.Fs } {
-    if root == "" { return "repository unavailable" }
+priv fn inspect_repo(root: str,name: str,input: str) -> Outcome needs { std.sys.Process, std.sys.Fs } {
+    if root == "" { return Outcome { text:"repository unavailable",failed:true } }
     let obj = std.json.Cursor.new(input)
     let path = obj.str_or("path","") ?? ""
-    let target = std.sys.Fs.resolve("$root/$path") ?? return "invalid path"
-    if path.starts_with("/") || !(target == root || target.starts_with("$root/")) || target.contains("/.git/") { return "path outside source tree" }
+    let target = std.sys.Fs.resolve("$root/$path") ?? return Outcome { text:"no such path: $path",failed:true }
+    if path.starts_with("/") || !(target == root || target.starts_with("$root/")) || target.contains("/.git/") { return Outcome { text:"path outside source tree",failed:true } }
     if name == "grep" {
         let pattern = obj.str_or("pattern","") ?? ""
-        if pattern == "" { return "missing pattern" }
+        if pattern.trim() == "" { return Outcome { text:"pattern is required",failed:true } }
         let args: Vec<str> = ["-C",root.clone(),"--literal-pathspecs","grep","-n","-I","-E","-e",pattern.clone(),"--"]
         if path != "" { args.push(path.clone()) }
-        return clip(git(args))
+        let cmd = std.sys.command("git")
+        cmd.args = move args
+        cmd.timeout_ns = 30000000000
+        let out = std.sys.Process.run_status(cmd) ?? return Outcome { text:"cannot run git grep",failed:true }
+        if out.timed_out { return Outcome { text:"git grep took over 30 seconds, narrow the path",failed:true } }
+        if out.stdout == "" {
+            if out.stderr.trim() == "" { return Outcome { text:"(no matches)" } }
+            return Outcome { text:clip("git grep: ${out.stderr.trim()}"),failed:true }
+        }
+        let found = out.stdout.lines()
+        if found.len() <= 200 { return Outcome { text:clip(out.stdout) } }
+        return Outcome { text:clip("${std.text.join(found.slice(0,200),"\n")}\n... (truncated, more than 200 lines)\n") }
     }
-    if name != "read_file" || path == "" { return "unknown tool or missing path" }
-    let data = std.sys.Fs.read_text(target) ?? return "cannot read file"
-    let lines = data.lines()
-    let first = obj.u64_or("start_line",1) ?? 1
-    let last = obj.u64_or("end_line",lines.len()) ?? lines.len()
+    if path == "" { return Outcome { text:"path is required",failed:true } }
+    let data = std.sys.Fs.read_text(target) ?? return Outcome { text:"cannot read $path as text",failed:true }
+    let first = obj.u64_or("start_line",0) ?? 0
+    let last = obj.u64_or("end_line",0) ?? 0
+    if first == 0 && last == 0 { return Outcome { text:clip(data) } }
+    let lines = data.split("\n")
     let text = ""
-    for i in 0..lines.len() {
-        if i+1 < first { continue }
-        if i+1 > last || text.len() > 16384 { break }
-        text.push("${i+1}|${lines[i]}\n")
-    }
-    clip(text)
+    for i in std.num.max(first,1)-1..std.num.min(if last == 0 { lines.len() } else { last },lines.len()) { text.push("${i+1}\t${lines[i]}\n") }
+    Outcome { text:clip(text) }
 }
 
 priv fn gateway(anth: bool) -> str needs { std.sys.Process,std.sys.Fs } {
     if !(std.sys.Fs.exists("/exe.dev") ?? false) { return "" }
-    let reply = execute("curl",["-q","-fsS","https://reflection.int.exe.xyz/integrations"],5000000000)
+    gateway_url(execute("curl",["-q","-fsS","https://reflection.int.exe.xyz/integrations"],5000000000),anth)
+}
+
+priv fn gateway_url(reply: str,anth: bool) -> str {
     let items = std.json.Cursor.new(reply).field("integrations") ?? return ""
     while true {
         let .Some(item) = items.next_elem() ?? .None else { break }
         if (item.str_or("type","") ?? "") != "llm" { continue }
         let name = item.str_or("name","") ?? ""
         if name.is_empty() || name.contains("/") { continue }
-        let team = if item.bool_or("team",false) ?? false { ".team" } else { "" }
-        let vendor = if anth { "anthropic" } else { "openai" }
-        return "https://$name$team.int.exe.xyz/$vendor"
+        let zone = if item.bool_or("team",false) ?? false { "team" } else { "int" }
+        return "https://$name.$zone.exe.xyz/${if anth { "anthropic" } else { "openai" }}"
     }
     ""
+}
+
+test "gateway discovery" {
+    let one = "{\"integrations\":[{\"name\":\"discord\",\"type\":\"discord\"},{\"name\":\"llm\",\"type\":\"llm\"}]}"
+    assert gateway_url(one,false) == "https://llm.int.exe.xyz/openai"
+    assert gateway_url(one,true) == "https://llm.int.exe.xyz/anthropic"
+    assert gateway_url("{\"integrations\":[{\"name\":\"acme\",\"type\":\"llm\",\"team\":true}]}",false) == "https://acme.team.exe.xyz/openai"
+    assert gateway_url("{\"integrations\":[{\"name\":\"discord\",\"type\":\"discord\"}]}",false) == ""
+    assert gateway_url("",false) == ""
 }
 
 priv struct Provider { url: str, anth: bool, key: str, auth: str, model: str }
@@ -85,7 +104,7 @@ priv fn provider(model: str) -> Provider needs { std.sys.Env,std.sys.Process,std
 
 test "repository tools refuse traversal" {
     provide { std.sys.Host } {
-        assert inspect_repo("/tmp","read_file","{\"path\":\"../etc/passwd\"}") == "path outside source tree"
+        assert inspect_repo("/tmp","read_file","{\"path\":\"../etc/passwd\"}") .text == "path outside source tree"
     }
 }
 

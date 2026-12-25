@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -17,6 +18,7 @@ static CURLcode (*info)(CURL *, CURLINFO, ...);
 static void (*cleanup)(CURL *);
 static struct curl_slist *(*append)(struct curl_slist *, const char *);
 static void (*free_list)(struct curl_slist *);
+static const char *(*describe)(CURLcode);
 static int ready;
 
 // macOS keeps its libraries in a cache, so this path loads without being a file.
@@ -37,7 +39,8 @@ static void load_curl(void) {
     cleanup = dlsym(lib, "curl_easy_cleanup");
     append = dlsym(lib, "curl_slist_append");
     free_list = dlsym(lib, "curl_slist_free_all");
-    ready = init && make_easy && option && perform && info && cleanup &&
+    describe = dlsym(lib, "curl_easy_strerror");
+    ready = describe && init && make_easy && option && perform && info && cleanup &&
         append && free_list && init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
 }
 
@@ -81,18 +84,31 @@ static int64_t throttled(CURL *easy, const struct output *body) {
     return -2 - (int64_t)(wait < 86400 ? wait : 86400);
 }
 
+// Leaves the reason for a failure where the reply would be, ending in a zero.
+static void explain(struct output *out, long status, const char *reason) {
+    char text[3072];
+    if (status && status != 200)
+        snprintf(text, sizeof(text), "API %ld: %.*s", status,
+                 (int)(out->used < 2000 ? out->used : 2000), (const char *)out->data);
+    else snprintf(text, sizeof(text), "%s", reason);
+    size_t n = strlen(text) + 1;
+    if (n <= out->capacity) memcpy(out->data, text, n);
+}
+
 // Positive return = length. -1 = retryable. Below -1 = throttled. 0 = permanent failure.
 // The calling Blood function owns all slices throughout this synchronous call.
 int64_t meat_post(const char *url, size_t url_len, const char *auth, size_t auth_len,
                   const char *data, size_t len, uint64_t timeout_ms, uint64_t anthropic,
                   unsigned char *dest, size_t cap) {
+    struct output buffer = {dest, cap, 0};
+    explain(&buffer, 0, "could not start the request");
     pthread_once(&once, load_curl);
+    if (!ready) explain(&buffer, 0, "could not load the system's libcurl");
     if (!ready || !url_len || memchr(url, 0, url_len) ||
         (auth_len && (memchr(auth, 0, auth_len) || memchr(auth, '\r', auth_len) ||
                       memchr(auth, '\n', auth_len)))) return 0;
     CURL *easy = make_easy();
     if (!easy) return 0;
-    struct output buffer = {dest, cap, 0};
     char *address = strndup(url, url_len);
     char *credential = auth_len ? strndup(auth, auth_len) : NULL;
     struct curl_slist *headers = NULL;
@@ -131,6 +147,7 @@ int64_t meat_post(const char *url, size_t url_len, const char *auth, size_t auth
         else if (status == 429 || status == 503 || status == 529) result = throttled(easy, &buffer);
         else if (status == 200 || status == 408 || status >= 500) result = -1;
     } else if (!refused && dropped(rc)) result = -1;
+    if (result <= 0) explain(&buffer, status, rc == CURLE_OK ? "empty reply" : describe(rc));
 done:
     cleanup(easy);
     free_list(headers);
@@ -171,7 +188,7 @@ int64_t meat_start(const char *url, size_t url_len, const char *auth, size_t aut
     if (url_len) memcpy(job->text, url, url_len);
     if (auth_len) memcpy(job->text + url_len, auth, auth_len);
     if (len) memcpy(job->text + url_len + auth_len, data, len);
-    job->reply = malloc(cap);
+    job->reply = malloc(cap < 4096 ? 4096 : cap);
     if (job->reply && pthread_create(&job->thread, NULL, run_job, job) == 0) return (int64_t)(intptr_t)job;
     free(job->reply);
     free(job);
@@ -190,7 +207,8 @@ int64_t meat_poll(int64_t handle, uint64_t stop) {
 int64_t meat_take(int64_t handle, unsigned char *dest, size_t cap) {
     struct job *job = (struct job *)(intptr_t)handle;
     pthread_join(job->thread, NULL);
-    if (job->result > 0 && (size_t)job->result <= cap) memcpy(dest, job->reply, (size_t)job->result);
+    size_t n = job->result > 0 ? (size_t)job->result : strlen((char *)job->reply) + 1;
+    if (n <= cap) memcpy(dest, job->reply, n);
     free(job->reply);
     free(job);
     return 0;

@@ -7,7 +7,7 @@ priv fn single_line(s: str) -> bool {
     true
 }
 
-priv fn framing(lines: Vec<str>,rows: Vec<Row>) -> str {
+priv fn framing(lines: Vec<str>,rows: Vec<Row>,mut problems: Vec<str>) {
     let start: u64 = 0
     let changed = false
     let imports = false
@@ -20,10 +20,10 @@ priv fn framing(lines: Vec<str>,rows: Vec<Row>) -> str {
         let boundary = i == lines.len() || line.starts_with("diff --git ")
         if boundary || (line.starts_with("@@") && !line.starts_with("@@@")) {
             if start > 0 && !imports && has_source && !changed && !hidden(rows[start-1]) {
-                return "remove the complete empty hunk starting at $start"
+                problems.push("remove the complete empty hunk starting at $start")
             }
             if boundary {
-                if file > 0 && !file_imports && !file_content && !hidden(rows[file-1]) { return "empty file header at $file" }
+                if file > 0 && !file_imports && !file_content && !hidden(rows[file-1]) { problems.push("empty file header at $file, remove the complete file section") }
                 file = i+1
                 file_imports = false
                 file_content = false
@@ -42,14 +42,13 @@ priv fn framing(lines: Vec<str>,rows: Vec<Row>) -> str {
         }
         if row.mark != "" { continue }
         if line.starts_with("\\ No newline") && !hidden(row) && (i == 0 || hidden(rows[i-1])) {
-            return "no-newline marker has no source line"
+            problems.push("no-newline marker on line ${i+1} has no source line")
         }
         if (file > 0 && (line.starts_with("rename from ") || line.starts_with("copy from "))) || line.starts_with("--- ") {
-            if i+1 >= lines.len() || hidden(row) != hidden(rows[i+1]) { return "unpaired metadata on line ${i+1}" }
+            if i+1 >= lines.len() || hidden(row) != hidden(rows[i+1]) { problems.push("unpaired metadata on line ${i+1}, keep or remove it together with the next line") }
         }
         if !hidden(row) && !line.starts_with("index ") && !line.starts_with("--- ") && !line.starts_with("+++ ") && line != "" { file_content = true }
     }
-    ""
 }
 
 test "disjoint original coordinates and CRLF" {

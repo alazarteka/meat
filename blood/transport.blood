@@ -21,6 +21,7 @@ priv fn cut_off(reply: str) -> bool {
 
 priv struct Reply {
     text: str = ""
+    error: str = ""          // why there is no text
     late: bool = false       // timed out or out of retries, so waiting could have helped
     throttled: bool = false  // rejected among concurrent chunks, to be repeated by their gate
     hint: u64 = 0            // the provider's Retry-After in nanoseconds
@@ -39,7 +40,7 @@ priv fn exchange(p: Provider,body: str,ms: u64,gate: std.sync.Mutex<Gate>,mut bu
     while true {
         let n = Http.poll(job,if stopped(gate) { 1 } else { 0 })
         if n != std.i64.MIN {
-            let size = if n > 0 { n.to_u64() } else { 0 }
+            let size: u64 = if n > 0 { n.to_u64() } else { 4096 }
             if buf.len() < size { buf.resize(size,0) }
             let _ = Http.take(job,mut buf.slice_mut(0,size))
             return n
@@ -53,6 +54,7 @@ priv fn post(p: Provider,body: str,timeout: u64,gate: std.sync.Mutex<Gate>,mut b
     let deadline = std.sys.Clock.now()+timeout
     let backoff: u64 = 1000000000
     let attempt: u64 = 0
+    let error = "no reply within 4 minutes"
     while !stopped(gate) {
         let now = std.sys.Clock.now()
         if now >= deadline { break }
@@ -60,22 +62,46 @@ priv fn post(p: Provider,body: str,timeout: u64,gate: std.sync.Mutex<Gate>,mut b
         if n > 0 {
             let reply = std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? ""
             if !cut_off(reply) { return Reply { text:move reply } }
+            error = "stream ended without a final response event"
+        } else {
+            error = "${if p.anth { "anthropic" } else { "openai" }} ${failure(buf)}"
+            error = without_key(p,error)
         }
-        if n == 0 { return Reply {} }
+        if n == 0 { return Reply { error:move error } }
         now = std.sys.Clock.now()
         let hint: u64 = 0
         if n < -1 && gate.with({ g => g.limit > 0 }) {
             hint = (-2-n).to_u64()*1000000000
             // A wait that can't fit is no schedule. Plain backoff fails soon if it is meant.
             if now+hint >= deadline { hint = 0 }
-            if gate.with({ g => g.pooled && contended(g,now) }) { return Reply { throttled:true,hint:hint } }
+            if gate.with({ g => g.pooled && contended(g,now) }) { return Reply { throttled:true,hint:hint,error:move error } }
         }
         let wait = std.num.max(backoff,hint)
-        if (hint == 0 && attempt == 3) || now+wait >= deadline { break }
+        if (hint == 0 && attempt == 3) || now+wait >= deadline { error = "after ${attempt+1} attempts: $error"; break }
         pause(gate,wait)
         if hint == 0 { attempt += 1; backoff *= 2 }
     }
-    Reply { late:true }
+    Reply { late:true,error:move error }
+}
+
+// A provider may quote the key it refused.
+priv fn without_key(p: Provider,error: str) -> str {
+    let out = error.clone()
+    for word in p.auth.split(" ") {
+        if word.len() > 3 && word != "Authorization:" && word != "x-api-key:" && word != "Bearer" { out = out.replace(word,"[key]") }
+    }
+    out
+}
+
+// The C side leaves the reason for a failure in the buffer, ending in a zero.
+priv fn failure(buf: std.bytes.Bytes) -> str {
+    let all = buf.view_of()
+    let n: u64 = 0
+    while n < all.len() && n < 4096 && all[n] != 0 { n += 1 }
+    let text = std.text.from_utf8_lossy(all[0..n])
+    let out = ""
+    for c in text.chars() { out.push(if c < 32 || (c >= 127 && c < 160) { " " } else { std.text.from_scalar(c) }) }
+    if out.trim() == "" { "no usable reply" } else { out.trim() }
 }
 
 test "event stream cut off" {

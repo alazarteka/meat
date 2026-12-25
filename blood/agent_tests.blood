@@ -1,0 +1,145 @@
+namespace meat
+
+// What the model reads was tuned against real diffs, so it is held to the exact
+// text that Go sent.
+test "recorded prompts" {
+    provide { std.sys.Host } {
+        for line in std.sys.Fs.read_text("testdata/prompts.jsonl")?.lines() {
+            let c = std.json.Cursor.new(line)
+            let diff = c.field("diff")?.as_str()?
+            assert prompt(diff,moved_blocks(diff),c.bool_or("tools",false)?) == c.field("prompt")?.as_str()?
+        }
+    }
+}
+
+test "recorded feedback" {
+    provide { std.sys.Host } {
+        let seen: u64 = 0
+        let failures: u64 = 0
+        for line in std.sys.Fs.read_text("testdata/upstream.jsonl")?.lines() {
+            let c = std.json.Cursor.new(line)
+            let want = field(c,"feedback")
+            if want == "" { continue }
+            seen += 1
+            let diff = c.field("diff")?.as_str()?
+            let r = apply(diff,parse_plan(raw(c.field("plan")?)).plan)
+            let got = feedback(r,moved_blocks(diff))
+            if got != "${want}Preview (revised plans still use ORIGINAL line coordinates):\n${r.text}" {
+                std.sys.Stdio.eprintln("${field(c,"test")}\n  want $want\n  got  $got")
+                failures += 1
+            }
+        }
+        assert seen == 95
+        assert failures == 0
+    }
+}
+
+priv const HEAD: str = "diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new\n"
+
+priv fn reply_to(name: str,input: str) -> Outcome needs { std.sys.Process,std.sys.Fs } {
+    let best = Answer {}
+    let accepted = false
+    let out = handle(mut best,mut accepted,"",Piece { data:HEAD.clone() },Invocation { name:name.clone(),input:input.clone() })
+    assert accepted == (best.summary != "")
+    out
+}
+
+test "a plan must have the exact shape of the schema" {
+    provide { std.sys.Host } {
+        for input in ["{\"summary\":\"s\"}","{\"remove\":null,\"replace\":[],\"fold\":[],\"summary\":\"s\"}","{\"remove\":[],\"replace\":null,\"fold\":[],\"summary\":\"s\"}","{\"remove\":[],\"replace\":[],\"fold\":null,\"summary\":\"s\"}"] {
+            let out = reply_to("submit",input)
+            assert out.failed && out.text.contains("must all be JSON arrays")
+        }
+        for input in ["{\"smart_diff\":\"+x\",\"summary\":\"s\",\"remove\":[],\"replace\":[],\"fold\":[]}","{\"remove\":[{\"start_line\":1,\"end_line\":2,\"why\":1}],\"replace\":[],\"fold\":[]}"] {
+            let out = reply_to("submit",input)
+            assert out.failed && out.text.contains("unknown field")
+        }
+        for input in ["","[]","{\"remove\":[1],\"replace\":[],\"fold\":[]}","{\"remove\":[{\"start_line\":-1,\"end_line\":2}],\"replace\":[],\"fold\":[]}","{\"remove\":[],\"replace\":[{\"line\":3}],\"fold\":[]}"] {
+            assert reply_to("preview_plan",input).text.starts_with("invalid input: ")
+        }
+    }
+}
+
+test "every problem of a plan comes back at once" {
+    provide { std.sys.Host } {
+        let out = reply_to("submit","{\"remove\":[{\"start_line\":0,\"end_line\":1},{\"start_line\":2,\"end_line\":9}],\"fold\":[{\"start_line\":3,\"end_line\":4}],\"replace\":[{\"line\":3,\"old\":\"old\",\"new\":\"fresh\"}],\"summary\":\" \"}")
+        assert out.failed
+        for part in ["summary must not be empty","4 errors","remove[0]: invalid","remove[1]: line 9 is past","fold[0]: mixed diff markers","replace[0]: new must match"] { assert out.text.contains(part) }
+    }
+}
+
+test "feedback and errors are bounded" {
+    provide { std.sys.Host } {
+        let edits: Vec<str> = []
+        for i in 0..2000 { edits.push("{\"line\":${100+i},\"old\":\"x\",\"new\":\"...\"}") }
+        let out = reply_to("submit","{\"remove\":[],\"fold\":[],\"replace\":[${std.text.join(edits,",")}],\"summary\":\"s\"}")
+        assert out.failed && out.text.len() < 16500 && out.text.contains("(truncated, ")
+    }
+}
+
+test "a preview shows the result and submits nothing" {
+    provide { std.sys.Host } {
+        let out = reply_to("preview_plan","{\"remove\":[],\"replace\":[],\"fold\":[]}")
+        assert !out.failed && out.text.contains("Retention: 2/2") && out.text.ends_with(HEAD)
+        assert !reply_to("submit","{\"remove\":[],\"replace\":[],\"fold\":[],\"summary\":\"s\"}").failed
+        assert reply_to("deploy","{}").text == "unknown tool \"deploy\""
+    }
+}
+
+test "summaries" {
+    assert summary_issue("Fine") == ""
+    for s in [""," ","two\nlines","\u{1b}[31mred"] { assert summary_issue(s) != "" }
+    let long = ""
+    for _ in 0..501 { long.push("a") }
+    assert summary_issue(long).contains("501 bytes")
+}
+
+test "retention pressure" {
+    assert !high(Reading { raw:39,kept:39 }) && !high(Reading { raw:100,kept:19 }) && !high(Reading { raw:100,kept:44 })
+    assert high(Reading { raw:100,kept:45 }) && high(Reading { raw:200,kept:80 })
+}
+
+test "provider replies" {
+    let event = "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":1}}\n\n"
+    let done = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n"
+    assert unpack(done).body.contains("\"output\":[]")
+    assert unpack("$event$done").body.starts_with("{\"output\":[{\"id\":1}]")
+    assert unpack(event).error.contains("without a final response")
+    assert unpack("data: {\"type\":\"error\",\"code\":\"server\",\"message\":\"busy\"}").error == "stream error server: busy"
+    assert unpack("data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"x\",\"message\":\"y\"}}}").error == "x: y"
+    assert unpack("data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[]}}").error.contains("(max_output_tokens)")
+    assert unpack("{\"stop_reason\":\"max_tokens\",\"content\":[]}").error.contains("truncated at max_tokens")
+    assert unpack("{\"type\":\"error\",\"error\":{\"type\":\"overloaded\",\"message\":\"later\"}}").error == "overloaded: later"
+    assert unpack("{\"error\":null,\"output\":[]}").error == "" && unpack("{}").error != ""
+}
+
+priv fn check_tools(dir: str) needs { std.sys.Process,std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.sys.Fs.resolve(dir)?
+    let long = ""
+    for i in 0..300 { long.push("row $i\n") }
+    std.sys.write_text("$root/a.go","package a\nfunc Foo() {}\n")?
+    std.sys.write_text("$root/long.txt",long)?
+    for args in ["init -q","add ."] {
+        let all: Vec<str> = ["-C",root.clone()]
+        for a in args.split(" ") { all.push(a.clone()) }
+        let _ = git(all)
+    }
+    assert inspect_repo(root,"grep","{\"pattern\":\"func Foo\"}").text == "a.go:2:func Foo() {}\n"
+    assert inspect_repo(root,"grep","{\"pattern\":\"absent\"}").text == "(no matches)"
+    assert inspect_repo(root,"grep","{\"pattern\":\"(\"}").failed && inspect_repo(root,"grep","{\"pattern\":\" \"}").failed
+    assert inspect_repo(root,"grep","{\"pattern\":\"row\"}").text.ends_with("long.txt:200:row 199\n... (truncated, more than 200 lines)\n")
+    assert inspect_repo(root,"read_file","{\"path\":\"a.go\"}").text == "package a\nfunc Foo() {}\n"
+    assert inspect_repo(root,"read_file","{\"path\":\"a.go\",\"start_line\":2,\"end_line\":2}").text == "2\tfunc Foo() {}\n"
+    assert inspect_repo(root,"read_file","{\"path\":\"a.go\",\"start_line\":9}").text == ""
+    for path in ["../x","/etc/passwd","missing.go",""] { assert inspect_repo(root,"read_file","{\"path\":\"$path\"}").failed }
+}
+
+test "repository tools" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("meat")?
+        let dir = tmp.path().clone()
+        let result = try check_tools(dir)
+        tmp.close()?
+        assert result.is_ok()
+    }
+}
