@@ -273,7 +273,7 @@ func compileEditPlanMoves(raw string, in editPlan, provided []detectedMove, dete
 		if err := validateHiddenPythonBoundaries(lines, layout, pythonValidationState); err != nil {
 			problems = append(problems, err)
 		}
-		if err := validateHiddenReferences(lines, layout, pythonValidationState); err != nil {
+		if err := validateHiddenReferences(lines, layout, pythonValidationState, mandatoryHidden); err != nil {
 			problems = append(problems, err)
 		}
 		if err := validatePythonSuiteSkeleton(lines, layout, pythonValidationState); err != nil {

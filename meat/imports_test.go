@@ -374,6 +374,74 @@ func TestCompileEditPlan_CompletesImportFramingAfterModelRemoval(t *testing.T) {
 	}
 }
 
+// importContextDefinitionDiff has an import-only hunk whose context defines
+// log, and a behavioral hunk that defines tag and uses both names.
+const importContextDefinitionDiff = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n" +
+	"@@ -1,4 +1,3 @@\n-import warnings\n import logging\n \n log = logging.getLogger()\n" +
+	"@@ -10,2 +9,3 @@\n-log.info(\"a\")\n+tag = \"b\"\n+log.info(tag)\n pass\n"
+
+func TestCompileEditPlan_CompilerHiddenContextDefinitionIsNotAModelError(t *testing.T) {
+	const want = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n" +
+		"@@ -10,2 +9,3 @@\n-log.info(\"a\")\n+tag = \"b\"\n+log.info(tag)\n pass\n"
+	for name, plan := range map[string]editPlan{
+		"empty plan":             {},
+		"redundant model remove": {Remove: []lineRange{{StartLine: 4, EndLine: 8}}},
+	} {
+		compiled, err := compileEditPlan(importContextDefinitionDiff, plan)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if compiled.smartDiff != want {
+			t.Fatalf("%s: reading diff =\n%s\nwant\n%s", name, compiled.smartDiff, want)
+		}
+	}
+
+	// The same diff still protects a definition the model chooses to hide, and
+	// reports only that one.
+	_, err := compileEditPlan(importContextDefinitionDiff, editPlan{Remove: []lineRange{{StartLine: 11, EndLine: 11}}})
+	if err == nil || !strings.Contains(err.Error(), `remove: hides definition "tag"`) || strings.Contains(err.Error(), `"log"`) {
+		t.Fatalf("model-hidden definition error = %v", err)
+	}
+}
+
+// Context of a hunk that keeps behavioral rows is not compiler-hidden, so the
+// model hiding a definition there is still an error.
+func TestCompileEditPlan_ModelHiddenDefinitionBesideImportIsRejected(t *testing.T) {
+	raw := "diff --git a/a.py b/a.py\n@@ -1,3 +1,3 @@\n-import warnings\n+import logging\n log = logging.getLogger()\n-log.info(1)\n+log.info(2)\n"
+	_, err := compileEditPlan(raw, editPlan{Remove: []lineRange{{StartLine: 5, EndLine: 5}}})
+	if err == nil || !strings.Contains(err.Error(), `remove: hides definition "log"`) {
+		t.Fatalf("model-hidden definition error = %v", err)
+	}
+}
+
+func TestCompileEditPlan_CompilerHiddenContextWithSuitePlaceholder(t *testing.T) {
+	raw := "diff --git a/a.py b/a.py\n@@ -1,3 +1,2 @@\n-import warnings\n import logging\n log = logging.getLogger()\n" +
+		"@@ -9,2 +8,4 @@\n+def load():\n+    import json\n-log.info(1)\n+log.info(2)\n pass\n"
+	compiled, err := compileEditPlan(raw, editPlan{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "+def load():\n+    ...\n-log.info(1)\n+log.info(2)\n"; !strings.Contains(compiled.smartDiff, want) || strings.Contains(compiled.smartDiff, "getLogger") {
+		t.Fatalf("reading diff =\n%s", compiled.smartDiff)
+	}
+}
+
+func TestAbridge_CompilerHiddenContextDefinitionCostsNoTurns(t *testing.T) {
+	model := &scriptedModel{turns: []*Response{assistant(toolUse("submit", "submit", submission{
+		Remove: []lineRange{}, Replace: []lineReplacement{}, Fold: []lineFold{}, Summary: "Logs a tag.",
+	}))}}
+	result, err := Abridge(context.Background(), model, Request{UnifiedDiff: importContextDefinitionDiff})
+	if err != nil {
+		t.Fatalf("after %d turns: %v", model.seen, err)
+	}
+	if model.seen != 1 {
+		t.Fatalf("turns = %d, want 1", model.seen)
+	}
+	if !strings.Contains(result.SmartDiff, "+log.info(tag)") {
+		t.Fatalf("behavior was lost:\n%s", result.SmartDiff)
+	}
+}
+
 func TestAbridge_MandatoryImportsApplyToIdentityPreviewAndSubmit(t *testing.T) {
 	raw := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@\n+package a\n+import \"fmt\"\n+func run() { fmt.Println(1) }\n"
 	identity := editPlan{Remove: []lineRange{}, Replace: []lineReplacement{}, Fold: []lineFold{}}

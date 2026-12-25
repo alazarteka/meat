@@ -192,14 +192,18 @@ func pythonNewSideStates(lines []sourceLine, layout diffLayout) (insideTriple []
 	return insideTriple, depthBefore
 }
 
-func validateHiddenReferences(lines []sourceLine, layout diffLayout, state planState) error {
+// validateHiddenReferences rejects a plan that hides a Python definition while a
+// retained row still uses it. Rows the compiler itself hides are exempt: an
+// import-only hunk is removed whole, including context such as `logger = ...`,
+// and no model plan can bring that context back.
+func validateHiddenReferences(lines []sourceLine, layout diffLayout, state planState, mandatory []bool) error {
 	insideTriple, depthBefore := pythonNewSideStates(lines, layout)
 	var problems []error
 	for i, line := range lines {
 		if !state.hidden[i] || !layout.python[i] || !isHunkSource(layout.kinds[i]) || len(line.text) < 2 || line.text[0] == '-' {
 			continue
 		}
-		if insideTriple[i] || depthBefore[i] != 0 {
+		if mandatory[i] || insideTriple[i] || depthBefore[i] != 0 {
 			continue
 		}
 		name, ok := simpleAssignedReference(pythonCodeWithoutStrings(line.text[1:]))
