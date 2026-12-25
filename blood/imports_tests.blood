@@ -116,3 +116,87 @@ test "Rust complete use section" {
     assert r.text.contains(" let value")
     assert r.text.contains("+consume(value)")
 }
+
+// Rows removed automatically must not reject a plan or leave a suite empty.
+
+test "suites emptied by automatic import removal keep their shape" {
+    let cases = [
+        ["     try:\n-        import a\n+        import b\n     except ImportError as e:\n-        raise A(e)\n+        raise B(e)\n","     try:\n+        ...\n     except ImportError as e:\n"],
+        ["+def make():\n+    # Comment first.\n+    from a import (\n+        b,\n+    )\n","+def make():\n+    # Comment first.\n+    ...\n"],
+        ["+with open(\n+    path,\n+):  # Trailing comment\n+    import a\n+work()\n","+):  # Trailing comment\n+    ...\n+work()\n"],
+        ["+def make():\n+    if TYPE_CHECKING:\n+        import a\n+work()\n","+def make():\n+    ...\n+work()\n"]
+    ]
+    for case in cases {
+        let r = apply("diff --git a/a.py b/a.py\n@@\n${case[0]}",Plan { remove:[],fold:[],replace:[] })
+        assert r.error == ""
+        assert r.text.contains(case[1])
+        assert !r.text.contains("import a") && !r.text.contains("import b")
+    }
+}
+
+test "import-only hunks are dropped without a suite error" {
+    let r = apply("diff --git a/a.py b/a.py\n@@\n try:\n-    import a\n+    import b\n except ImportError:\n@@\n+work()\n",Plan { remove:[],fold:[],replace:[] })
+    assert r.text == "diff --git a/a.py b/a.py\n@@\n+work()\n"
+}
+
+test "suites emptied by the plan are still rejected" {
+    let s = "diff --git a/a.py b/a.py\n@@\n+def make():\n+    # Comment first.\n+    import a\n+    work()\n+other()\n"
+    let p = Plan { remove:[Span {start_line:6,end_line:6}],fold:[],replace:[] }
+    assert apply(s,p).error == "empty Python suite on line 3"
+    p.remove = [Span {start_line:4,end_line:5}]
+    assert apply(s,p).error == ""
+}
+
+test "no-newline marker leaves with its import" {
+    let r = apply("diff --git a/a.py b/a.py\n@@\n+work()\n+import a\n\\ No newline at end of file\n",Plan { remove:[],fold:[],replace:[] })
+    assert r.text == "diff --git a/a.py b/a.py\n@@\n+work()\n"
+    let s = "diff --git a/a.py b/a.py\n@@\n+work()\n+done()\n\\ No newline at end of file\n"
+    assert apply(s,Plan { remove:[Span {start_line:4,end_line:4}],fold:[],replace:[] }).error.contains("no-newline")
+}
+
+test "plans may drop a complete import-only hunk" {
+    let s = "diff --git a/a.py b/a.py\n@@\n from a import b, \\\n     c\n+import d\n log = get()\n@@\n+tag = 1\n+log(tag)\n"
+    let p = Plan { remove:[Span {start_line:2,end_line:6}],fold:[],replace:[] }
+    assert apply(s,p).text == "diff --git a/a.py b/a.py\n@@\n+tag = 1\n+log(tag)\n"
+    p.remove.push(Span {start_line:8,end_line:8})
+    assert apply(s,p).error == "hides definition tag used on line 9"
+    // The definition stays protected when its hunk also changes behavior.
+    let mixed = s.replace("+import d\n","+import d\n+work()\n")
+    p.remove = [Span {start_line:7,end_line:7}]
+    assert apply(mixed,p).error == "hides definition log used on line 10"
+}
+
+test "placeholders do not use the names they hide" {
+    let r = apply("diff --git a/a.py b/a.py\n@@\n-old()\n+json = None\n+def load():\n+    import json\n+work()\n",Plan { remove:[Span {start_line:4,end_line:4}],fold:[],replace:[] })
+    assert r.error == ""
+    assert r.text.contains("+def load():\n+    ...\n+work()")
+}
+
+test "rows are imports by shape, not by first word" {
+    for s in ["import os","import os.path as p, sys","import os  # noqa","import a, \\","import qualified Data.Map as M","import java.util.List;","import a.b.*","import a.b.{C, D}","import \"fmt\"","import f \"fmt\"","import (","import x from './y'","import x from \"https://a.b/c.js\"","import {","import type { A } from \"./a\"; // types",
+        "from a import b","from . import (","from .a import b as c, d","from a import *  # noqa","use a::b;","pub use a::{","use Foo\\Bar;","#include <a.h>","# include \"a.h\"","#import <A/A.h>","require 'json'","require(\"./a\");","using System;","const a = require('b').c;","const { a } = require('b')"] { assert imported(s,true) }
+    for s in ["import that callable and return it","import the module (if any)","import the \"best\"","from the old import path to the new","from a import path that works","require that the pointer not be freed","require (","require('./build')(XRegExp);","const app = require('./app').listen(80);","use the cache","# include the \"maxlength\" attribute","# include it","using (var a = b)"] { assert !imported(s,false) }
+}
+
+test "an import heading does not hide code after the import" {
+    let plan = Plan { remove:[],fold:[],replace:[] }
+    let py = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -13,2 +15,5 @@ from app.models import (\n"
+    let r = apply("$py \n+ADMIN_BYPASS = True\n+limit = charge(10)\n+x = 1\n \n",plan)
+    assert r.kept == 3 && r.text.contains("+ADMIN_BYPASS") && r.text.contains("+limit")
+    r = apply("${py}     \"Avg\",\n+    \"AnyValue\",\n     \"Count\",\n",plan)
+    assert r.kept == 1
+    r = apply("$py     First,\n+    Second as S,  # noqa\n-    Third,\n     Last\n )\n+use(S)\n",plan)
+    assert r.kept == 1 && r.text.contains("+use(S)") && !r.text.contains("Second") && !r.text.contains("Third")
+    let go = "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -3,4 +3,5 @@ import (\n"
+    r = apply("$go \t\"fmt\"\n+\tx \"a.com/b\" // why\n \n+\t_ \"embed\"\n )\n+var y = x.Z\n",plan)
+    assert r.kept == 1 && r.text.contains("+var y") && !r.text.contains("a.com") && !r.text.contains("embed")
+    r = apply("$go type C struct {\n-\tq Old\n+\tq New\n }\n-func F(q Old) {\n+func F(q New) {\n",plan)
+    assert r.kept == 4
+}
+
+test "a # inside a module name does not start a comment" {
+    let r = apply("diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -1,0 +1,3 @@\n+const cfg = require('#config');\n+const enabled = false;\n+start(enabled);\n",Plan { remove:[],fold:[],replace:[] })
+    assert r.kept == 2 && r.text.contains("+const enabled") && r.text.contains("+start(enabled)") && !r.text.contains("#config")
+    r = apply("diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,0 +1,4 @@\n+from a import (  # don't (yet)\n+    b,\n+)\n+use(b)\n",Plan { remove:[],fold:[],replace:[] })
+    assert r.kept == 1 && r.text.contains("+use(b)")
+}

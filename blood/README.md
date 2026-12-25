@@ -4,7 +4,7 @@ A native Blood port of [alazarteka/meat](https://github.com/alazarteka/meat/tree
 
 ## Build on Linux
 
-Install [Blood 0.0.19](https://github.com/anomalyco/blood#get-started), Clang 16 or newer, Make, Git and libcurl development headers (7.85+). On Debian, the libcurl package is `libcurl4-openssl-dev`. Online requests load the system `libcurl.so.4`. Optional exe.dev gateway discovery also uses the curl CLI.
+Install [Blood 0.0.22](https://github.com/anomalyco/blood#get-started), Clang 16 or newer, Make, Git and libcurl development headers (7.85+). On Debian, the libcurl package is `libcurl4-openssl-dev`. Online requests load the system `libcurl.so.4`. Optional exe.dev gateway discovery also uses the curl CLI.
 
 From the repository root, build the CLI and try the recorded Flask plan offline.
 
@@ -50,7 +50,7 @@ The 0.2.0 release changes the cache version so results made before the validator
 - `-model` overrides `MEAT_MODEL`. The upstream default is `gpt-5.6-sol`. Choose a model available to your account. IDs beginning with `claude-` or `anthropic/claude-` use Anthropic. Others use OpenAI Responses.
 - Set `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` through your environment. Optional `OPENAI_BASE_URL` and `ANTHROPIC_BASE_URL` point at a trusted provider or compatible gateway. On exe.dev the CLI checks for an attached gateway when no provider settings exist.
 - Online review sends the diff and potentially additional repository text from `read_file` and `grep` to the provider. Only use trusted repositories and approved endpoints. Even piped input can use repository context when run inside a checkout. The Linux transport uses libcurl in-process with TLS verification enabled. Request bodies stay in memory. Each provider response is capped at 4 MiB.
-- Results contain source code. The default cache is `~/.meat`. Set `MEAT_CACHE=''` to disable it or `-no-cache` to refresh. The Blood port has a separate cache identity from the Go implementation.
+- Results contain source code. The default cache is `~/.meat`. Set `MEAT_CACHE=''` to disable it or `-no-cache` to refresh. The Blood port has a separate cache identity from the Go implementation. Commit ids, dates and blob ids are not part of that identity, so a rebase or amend that leaves the change and message identical stays cached and shows the current ids. The code around the change may have moved on since; `-no-cache` judges it afresh.
 - `-plan FILE` is a local extension. Supply JSON with `remove`, `fold` and `replace` arrays and an optional `summary`. Coordinates are one-based and inclusive. See the fixtures for examples.
 
 ## Implementation
@@ -58,6 +58,7 @@ The 0.2.0 release changes the cache version so results made before the validator
 | File | Responsibility |
 | --- | --- |
 | `main.blood` | CLI, Git selection, cache, JSON, pager and color |
+| `volatile.blood` | Ids and dates that a rebase rewrites, for the cache |
 | `plan.blood`, `structure.blood` | Source-coordinate edits, metadata checks and rendering |
 | `guards.blood`, `python.blood`, `imports.blood` | Moved blocks, Python suites and imports |
 | `chunks.blood` | Splitting, merging, token counts and the public `abridge_with_model` entry point |

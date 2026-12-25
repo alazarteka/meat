@@ -1,5 +1,12 @@
 namespace meat
 
+priv fn placeholder(lines: Vec<str>,mut rows: Vec<Row>,i: u64) {
+    let width = indent(source_body(lines[i]))
+    rows[i].auto = false
+    rows[i].action = "placeholder"
+    rows[i].rendered = "${lines[i][0..width+1]}..."
+}
+
 priv fn guard_imports(lines: Vec<str>,mut rows: Vec<Row>) {
     for i in 0..lines.len() {
         if !rows[i].py || rows[i].mark == "-" || hidden(rows[i]) { continue }
@@ -21,11 +28,11 @@ priv fn guard_imports(lines: Vec<str>,mut rows: Vec<Row>) {
                 continue
             }
         }
-        let body = lines[i+1]
-        let width = indent(source_body(body))
-        rows[i+1].auto = false
-        rows[i+1].action = "placeholder"
-        rows[i+1].rendered = "${body[0..width+1]}..."
+        placeholder(lines,mut rows,i+1)
+    }
+    // A no-newline marker cannot outlive the import it describes.
+    for i in 1..lines.len() {
+        if rows[i-1].auto && rows[i].mark == "" && lines[i].starts_with("\\ No newline") { rows[i].auto = true }
     }
 }
 

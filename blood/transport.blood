@@ -7,6 +7,18 @@ pub shareable extern service Http {
     fn take(job: i64,mut output: [u8]) -> i64 = "meat_take";
 }
 
+// A close can also look like a normal end of the body. An event stream is whole
+// only once it has said how the response ended.
+priv fn cut_off(reply: str) -> bool {
+    if !reply.starts_with("data:") && !reply.starts_with("event:") { return false }
+    for line in reply.lines() {
+        if !line.starts_with("data:") { continue }
+        let kind = field(std.json.Cursor.new(line[5..line.len()]),"type")
+        if kind == "response.completed" || kind == "response.incomplete" || kind == "response.failed" || kind == "error" { return false }
+    }
+    true
+}
+
 priv struct Reply {
     text: str = ""
     late: bool = false       // timed out or out of retries, so waiting could have helped
@@ -45,7 +57,10 @@ priv fn post(p: Provider,body: str,timeout: u64,gate: std.sync.Mutex<Gate>,mut b
         let now = std.sys.Clock.now()
         if now >= deadline { break }
         let n = exchange(p,body,(deadline-now+999999)/1000000,gate,mut buf)
-        if n > 0 { return Reply { text:std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? "" } }
+        if n > 0 {
+            let reply = std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? ""
+            if !cut_off(reply) { return Reply { text:move reply } }
+        }
         if n == 0 { return Reply {} }
         now = std.sys.Clock.now()
         let hint: u64 = 0
@@ -61,4 +76,14 @@ priv fn post(p: Provider,body: str,timeout: u64,gate: std.sync.Mutex<Gate>,mut b
         if hint == 0 { attempt += 1; backoff *= 2 }
     }
     Reply { late:true }
+}
+
+test "event stream cut off" {
+    let item = "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{}}\n\n"
+    assert cut_off(item)
+    assert cut_off("${item}data: {\"type\":\"response.comp")
+    for kind in ["response.completed","response.incomplete","response.failed","error"] {
+        assert !cut_off("${item}data: {\"type\":\"$kind\"}\n\n")
+    }
+    assert !cut_off("{\"content\":[]}")
 }

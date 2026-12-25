@@ -1,0 +1,130 @@
+namespace meat
+
+// Values that name git objects or times, not the change. A rebase or amend
+// rewrites them while every reviewed line stays the same.
+priv fn volatile_prefix(line: str) -> str {
+    for p in ["commit ","Merge: ","Date: ","AuthorDate: ","CommitDate: ","index "] {
+        if line.starts_with(p) { return p.clone() }
+    }
+    ""
+}
+
+priv struct Masked { text: str = "", lines: Vec<str> = [] }
+
+priv fn hex_end(s: str,from: u64) -> u64 {
+    let i = from
+    while i < s.len() && ((s.byte(i) >= 48 && s.byte(i) <= 57) || (s.byte(i) >= 97 && s.byte(i) <= 102)) { i += 1 }
+    i
+}
+
+priv fn commit_line(s: str) -> bool {
+    if !s.starts_with("commit ") { return false }
+    let end = hex_end(s,7)
+    (end == 47 || end == 71) && (end == s.len() || (s[end..s.len()].starts_with(" (") && s.ends_with(")")))
+}
+
+// The offset of an index line's optional mode, or 0 if git did not write it.
+priv fn index_mode(s: str) -> u64 {
+    let a = hex_end(s,6)
+    if a == 6 || !s[a..s.len()].starts_with("..") { return 0 }
+    let b = hex_end(s,a+2)
+    if b == a+2 || (b != s.len() && (s.len() != b+7 || s.byte(b) != 32)) { return 0 }
+    for i in b+1..s.len() { if s.byte(i) < 48 || s.byte(i) > 55 { return 0 } }
+    b
+}
+
+priv fn extended_header(s: str) -> bool {
+    for p in ["old mode ","new mode ","new file mode ","deleted file mode ","similarity index ","dissimilarity index ","rename from ","rename to ","copy from ","copy to "] {
+        if s.starts_with(p) { return true }
+    }
+    false
+}
+
+// Blank volatile values only where git itself wrote them, in the header block
+// that opens `git show` output and on the index line of a text patch. A binary
+// file's index line stays because it alone identifies the content. Modes stay
+// because they are part of the change. Hunk and message rows carry a marker or
+// an indent, so they match neither. `lines` lists EVERY line with a volatile
+// prefix, blanked or not, so restore_volatile can notice a kept line that reads
+// the same as a blanked one. The text starts with `prefix`, to spare the cache
+// key another copy of the diff.
+priv fn mask_volatile(prefix: str,diff: str) -> Masked {
+    let out = Masked { text:std.text.with_capacity(prefix.len()+diff.len()) }
+    out.text.push(prefix)
+    let copied: u64 = 0
+    let preamble = false
+    let header = false
+    let pos: u64 = 0
+    while pos < diff.len() {
+        let end = diff.find_from("\n",pos) ?? diff.len()
+        let next = if end < diff.len() { end+1 } else { end }
+        if end == pos { preamble = false }
+        // Source rows start with a space, "+", "-" or "@".
+        if end == pos || diff.byte(pos) < 65 { header = false; pos = next; continue }
+        let line = diff[pos..end]
+        let rest = diff[next..diff.len()]
+        if pos == 0 && commit_line(line) { preamble = rest.starts_with("Author: ") || rest.starts_with("Merge: ") }
+        let kind = volatile_prefix(line)
+        if kind != "" {
+            out.lines.push(line.clone())
+            let mode = if kind == "index " { index_mode(line) } else { line.len() }
+            if if kind == "index " { header && mode > 0 && rest.starts_with("--- ") } else { preamble } {
+                out.text.push(diff[copied..pos+kind.len()])
+                out.text.push("\u{0}")
+                copied = pos+mode
+            }
+        }
+        header = line.starts_with("diff --git ") || (header && extended_header(line))
+        pos = next
+    }
+    out.text.push(diff[copied..diff.len()])
+    out
+}
+
+priv fn without_cr(s: str) -> str { if s.ends_with("\r") { s[0..s.len()-1].clone() } else { s.clone() } }
+
+// Rewrite a cached result made from a diff with volatile lines `old` to show
+// `now`, the current diff's. Equal masked text makes them match by position.
+// Outside hunks a reading diff holds only whole source lines, so replacing by
+// text is exact while each old text has one current text. If it has two, or the
+// summary quotes an outdated hash, there is no safe rewrite: report a miss.
+// Chunked CRLF diffs gain "\r" on header rows, so rows are compared without it.
+priv fn restore_volatile(mut r: ResultData,old: Vec<str>,now: Vec<str>) -> bool {
+    if old.len() != now.len() { return false }
+    let current: Map<str,str> = Map.new()
+    let changed = false
+    for i in 0..old.len() {
+        let key = without_cr(old[i])
+        let value = without_cr(now[i])
+        if (current.get(key) ?? value) != value { return false }
+        current.insert(key.clone(),value.clone())
+        if key == value { continue }
+        changed = true
+        let at: u64 = 0
+        while at < r.summary.len() {
+            let end = hex_end(r.summary,at)
+            if end >= at+7 && key.contains(r.summary[at..end]) { return false }
+            at = end+1
+        }
+    }
+    if !changed { return true }
+    let text = std.text.with_capacity(r.smart_diff.len()+64)
+    let copied: u64 = 0
+    let pos: u64 = 0
+    while pos < r.smart_diff.len() {
+        let end = r.smart_diff.find_from("\n",pos) ?? r.smart_diff.len()
+        if end > pos && r.smart_diff.byte(pos) >= 65 {
+            let key = r.smart_diff[pos..end].clone()
+            if key.ends_with("\r") { key = key[0..key.len()-1].clone() }
+            if current.lookup(key) is .Some(v) {
+                text.push(r.smart_diff[copied..pos])
+                text.push(v)
+                copied = pos+key.len()
+            }
+        }
+        pos = end+1
+    }
+    text.push(r.smart_diff[copied..r.smart_diff.len()])
+    r.smart_diff = move text
+    true
+}

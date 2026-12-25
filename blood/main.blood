@@ -5,6 +5,10 @@ pub struct ResultData {
     summary: str, smart_diff: str, input_tokens: u64, output_tokens: u64, elision: str
 }
 
+// Volatile lines of the diff a result came from, see mask_volatile.
+@derive(std.Json)
+priv struct CacheEntry { result: ResultData, volatile: Vec<str> }
+
 priv fn manifest(r: Reading) -> str {
     if r.raw == 0 { return "" }
     if r.text.trim() == "" { return "elided all ${r.raw} changed lines in ${r.files} files" }
@@ -111,14 +115,19 @@ priv fn run_cli() -> u8 needs { Http, std.sys.Stdio,std.sys.Env,std.sys.Process,
         let home = env("HOME")
         let dir = std.sys.Env.var("MEAT_CACHE") ?? if home == "" { "" } else { "$home/.meat" }
         let path = ""
+        let source = Masked {}
         if dir != "" {
-            let protocol = "blood-v3${rubric()}${openai_tools()}${claude_tools()}${prompt("",true)}${prompt("",false)}${user_prompt_moves()}${no_tool_call_nudge()}"
-            let key = std.enc.hex_32(std.crypto.sha256("$protocol\n$model\n$diff"))
+            let protocol = "blood-v5${rubric()}${openai_tools()}${claude_tools()}${prompt("",true)}${prompt("",false)}${user_prompt_moves()}${no_tool_call_nudge()}"
+            source = mask_volatile("$protocol\n$model\n",diff)
+            let key = std.enc.hex_32(std.crypto.sha256(source.text))
             path = "$dir/$key.json"
         }
         if dir != "" && !fresh {
             let cached = std.sys.Fs.read_text(path) ?? ""
-            if (try std.json.decode<ResultData>(cached)) is .Ok(r) { render(r,json); return 0 }
+            if (try std.json.decode<CacheEntry>(cached)) is .Ok(entry) {
+                let r = move entry.result
+                if restore_volatile(mut r,entry.volatile,source.lines) { render(r,json); return 0 }
+            }
         }
         let p = provider(model)
         if p.url == "" { return fail_cli("set ${p.key} or a provider base URL") }
@@ -127,7 +136,7 @@ priv fn run_cli() -> u8 needs { Http, std.sys.Stdio,std.sys.Env,std.sys.Process,
         if best.reading.error != "" { return fail_cli(best.reading.error) }
         if dir != "" {
             std.sys.Fs.create_dir_mode(dir,448) ?? ()
-            std.sys.Fs.write_atomic(path,std.json.encode(output(best))) ?? ()
+            std.sys.Fs.write_atomic(path,std.json.encode(CacheEntry { result:output(best),volatile:source.lines.clone() })) ?? ()
         }
     }
     if best.reading.error != "" { return fail_cli(best.reading.error) }
