@@ -280,6 +280,42 @@ func TestParallelChunks_ContentionGetsSoloRun(t *testing.T) {
 	}
 }
 
+// TestParallelChunks_SoloRunKeepsFirstRunUsage: tokens spent before a chunk
+// failed beside its siblings are still reported after its second run succeeds.
+func TestParallelChunks_SoloRunKeepsFirstRunUsage(t *testing.T) {
+	diff, names := chunkedFixture(t, 2)
+	var mu sync.Mutex
+	calls := map[int]int{}
+	var both sync.WaitGroup
+	both.Add(2)
+	m := &poolModel{n: 2, generate: func(_ context.Context, prompt string) (*Response, error) {
+		i := fileOf(t, prompt, names)
+		mu.Lock()
+		calls[i]++
+		call := calls[i]
+		mu.Unlock()
+		if call == 1 {
+			both.Done()
+			both.Wait() // the calls overlap, so a later failure is contention
+			if i == 0 {
+				return &Response{Content: []Block{textBlock("thinking")}, InputTokens: 100, OutputTokens: 7}, nil
+			}
+		}
+		if i == 0 && call == 2 {
+			return nil, fmt.Errorf("slow uplink: %w", context.DeadlineExceeded)
+		}
+		return submitEverything("Changes files."), nil
+	}}
+	res, err := Abridge(context.Background(), m, Request{UnifiedDiff: diff})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 100+7 from the failed run, then one 10+1 submit per chunk.
+	if calls[0] != 3 || res.InputTokens != 120 || res.OutputTokens != 9 {
+		t.Errorf("calls = %v, tokens = %d in, %d out; want 120 in, 9 out", calls, res.InputTokens, res.OutputTokens)
+	}
+}
+
 // TestChunkGate_QueueingDoesNotSpendBudget: waiting for admission moves the
 // chunk's deadline back by exactly that wait.
 func TestChunkGate_QueueingDoesNotSpendBudget(t *testing.T) {

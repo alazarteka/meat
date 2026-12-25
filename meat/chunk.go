@@ -935,12 +935,15 @@ func abridgeChunked(ctx context.Context, model Model, req Request) (*Result, err
 		progress(fmt.Sprintf("large diff: abridging %d chunks", modelChunks))
 	}
 	status := &chunkProgress{emit: progress}
+	// Per chunk rather than from its Result, so that a chunk run a second time
+	// also counts the calls of its failed first run.
+	usage := make([]tokenUsage, modelChunks)
 	results, err := runChunks(ctx, modelChunks, chunkWorkersFor(model), func(ctx context.Context, i int, gate *chunkGate) (*Result, error) {
 		label := fmt.Sprintf("chunk %d/%d", i+1, modelChunks)
 		sub := req
 		sub.UnifiedDiff = agentChunks[i].text
 		sub.Progress = func(msg string) { status.update(label, msg, gate != nil) }
-		opts := runOptions{chunkRun: true, chunkMoves: mapMovesToChunk(wholeMoves, agentChunks[i].origins), gate: gate}
+		opts := runOptions{chunkRun: true, chunkMoves: mapMovesToChunk(wholeMoves, agentChunks[i].origins), gate: gate, usage: &usage[i]}
 		res, err := abridgeOne(ctx, model, sub, opts)
 		if err != nil {
 			return nil, &chunkError{label: label, err: err}
@@ -975,9 +978,9 @@ func abridgeChunked(ctx context.Context, model Model, req Request) (*Result, err
 			continue
 		}
 		res := results[run]
+		merged.InputTokens += usage[run].input
+		merged.OutputTokens += usage[run].output
 		run++
-		merged.InputTokens += res.InputTokens
-		merged.OutputTokens += res.OutputTokens
 		if strings.TrimSpace(res.SmartDiff) != "" {
 			piece := res.SmartDiff
 			if chunk.sectionID >= 0 {

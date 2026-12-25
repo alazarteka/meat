@@ -91,6 +91,13 @@ type runOptions struct {
 	// gate, when non-nil, admits this run's model calls alongside those of
 	// concurrently running chunks (see parallel.go).
 	gate *chunkGate
+	// usage, when non-nil, collects the tokens of every model call, including
+	// those of a run that ends in an error and so returns no Result.
+	usage *tokenUsage
+}
+
+type tokenUsage struct {
+	input, output int
 }
 
 // Result is the abridged reading diff. The json tags give embedders and the
@@ -180,6 +187,10 @@ func abridgeOne(ctx context.Context, model Model, req Request, opts runOptions) 
 		}
 		inTok += resp.InputTokens
 		outTok += resp.OutputTokens
+		if opts.usage != nil {
+			opts.usage.input += resp.InputTokens
+			opts.usage.output += resp.OutputTokens
+		}
 
 		messages = append(messages, Message{Role: RoleAssistant, Content: resp.Content})
 
