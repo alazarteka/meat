@@ -37,15 +37,99 @@ priv fn projection(old: str, replacement: str) -> bool {
     false
 }
 
-priv fn imported(s: str) -> bool {
-    for prefix in ["import ", "from ", "use ", "pub use ", "pub(crate) use ", "# include ", "#include ", "#include<", "#import ", "require ", "require(", "using ", "export import "] {
-        if s.starts_with(prefix) {
-            if prefix == "from " { return s.contains(" import ") }
-            if prefix == "using " { return s.ends_with(";") && !s.contains("(") }
-            return true
+// Comma-separated names, as in "a.b as c, d". Prose has more words in a row.
+priv fn import_names(s: str) -> bool {
+    let list = s.trim()
+    if list.ends_with("\\") { list = list[0..list.len()-1].trim() }
+    if list.ends_with(",") { list = list[0..list.len()-1].trim() }
+    for item in list.split(",") {
+        let words: Vec<str> = []
+        for w in item.replace("\t"," ").split(" ") { if w != "" { words.push(w.clone()) } }
+        if !(words.len() == 1 || (words.len() == 3 && words[1] == "as")) { return false }
+        for w in words {
+            for i in 0..w.len() { if !identifier(w.byte(i)) && w.byte(i) != 46 && w.byte(i) != 42 { return false } }
         }
     }
-    (s.starts_with("const ") || s.starts_with("let ") || s.starts_with("var ")) && s.contains("= require(")
+    true
+}
+
+// Drops a trailing # comment. A # inside quotes, as in require('#config'), stays.
+priv fn code_part(s: str) -> str {
+    let code = ""
+    for part in s.split("#") {
+        code.push(part)
+        if code.split("'").len()%2 == 1 && code.split("\"").len()%2 == 1 { break }
+        code.push("#")
+    }
+    code.trim()
+}
+
+// Nothing may follow a require but a property. A call does work.
+priv fn plain_require(s: str) -> bool {
+    let start = s.find("require(") ?? return false
+    let end = s.find_from(")",start) ?? return true
+    !s[end..s.len()].contains("(")
+}
+
+// Nobody is told about rows hidden here, so a row must have the shape of an
+// import and not just its first word. Docstrings and comments start the same way.
+priv fn imported(s: str,go_file: bool) -> bool {
+    if s.starts_with("import ") {
+        let rest = s[7..s.len()].clone().split(" //")[0].trim()
+        if rest.ends_with(";") || rest.contains("{") || rest == "(" { return true }
+        if rest.ends_with("\"") || rest.ends_with("'") { return rest.starts_with("\"") || rest.starts_with("'") || rest.contains(" from ") || (go_file && rest.split(" ").len() == 2) }
+        return import_names(code_part(rest).replace("qualified ","").split(";")[0])
+    }
+    if s.starts_with("from ") {
+        let at = s.find(" import ") ?? return false
+        let names = code_part(s[at+8..s.len()])
+        return !s[5..at].trim().contains(" ") && (names.starts_with("(") || import_names(names.split(";")[0]))
+    }
+    for prefix in ["use ","pub use ","pub(crate) use "] {
+        if s.starts_with(prefix) { return s.ends_with(";") || s.contains("::") || s.contains("{") }
+    }
+    for prefix in ["# include ","#include ","#include<","#import "] {
+        if s.starts_with(prefix) {
+            let target = s[prefix.len()..s.len()].trim()
+            return prefix == "#include<" || target.starts_with("<") || target.starts_with("\"")
+        }
+    }
+    if s.starts_with("require ") {
+        let target = s[8..s.len()].trim()
+        return target.starts_with("\"") || target.starts_with("'")
+    }
+    if s.starts_with("require(") { return plain_require(s) }
+    if s.starts_with("using ") { return s.ends_with(";") && !s.contains("(") }
+    if s.starts_with("export import ") { return true }
+    (s.starts_with("const ") || s.starts_with("let ") || s.starts_with("var ")) && s.contains("= require(") && plain_require(s)
+}
+
+// Git repeats an "import (" line as the heading of a later hunk even when the
+// list ended before it. Only believe it if one side's rows read as its members.
+priv fn continues_import(lines: Vec<str>,from: u64,side: str,go_file: bool) -> bool {
+    for i in from..lines.len() {
+        let s = lines[i]
+        if s.starts_with("\\") { continue }
+        if !s.starts_with("+") && !s.starts_with("-") && !s.starts_with(" ") { return true }
+        if !s.starts_with(side) && !s.starts_with(" ") { continue }
+        let row = source_body(s).trim()
+        if go_file {
+            if row == ")" { return true }
+            if row == "" || row.starts_with("//") { continue }
+            let words = row.split("//")[0].trim().split(" ")
+            let path = words[words.len()-1]
+            if words.len() > 2 || path.len() < 2 || !path.starts_with("\"") || !path.ends_with("\"") { return false }
+            continue
+        }
+        let code = code_part(row)
+        if code == "" { continue }
+        let end = code.ends_with(")")
+        let names = if end { code[0..code.len()-1].trim() } else { code.clone() }
+        if names != "" && !import_names(names) { return false }
+        if end { return true }
+        if !code.ends_with(",") { return i+1 < lines.len() && source_body(lines[i+1]).trim().starts_with(")") }
+    }
+    true
 }
 
 priv struct Row {
@@ -77,9 +161,8 @@ priv fn classify(lines: Vec<str>) -> Vec<Row> {
             h = i+1
             embedded = Map.new()
             closing = Map.new()
-            if s.ends_with(" import (") && i+1 < lines.len() && !lines[i+1].contains("()") {
-                closing.insert("+",")")
-                closing.insert("-",")")
+            if s.ends_with(" import (") {
+                for side in ["+","-"] { if continues_import(lines,i+1,side,go_file) { closing.insert(side.clone(),")") } }
             }
         } else if h > 0 && (s.starts_with("+") || s.starts_with("-") || s.starts_with(" ")) {
             let mark = s[0..1].clone()
@@ -114,11 +197,12 @@ priv fn classify(lines: Vec<str>) -> Vec<Row> {
                 if !stop.is_empty() {
                     row.auto = true
                     if body.contains(stop) { let _ = closing.remove(side) }
-                } else if imported(body) {
+                } else if imported(body,go_file) {
                     if go_file && !inside && !body.starts_with("import ") { continue }
                     if inside && ((body.starts_with("use ") && !body.contains("::")) || (body.starts_with("#include ") && !body.contains("<") && !body.contains("\""))) { continue }
                     row.auto = true
-                    if body.contains("(") && !body.contains(")") { closing.insert(side.clone(), ")") }
+                    let code = code_part(body)
+                    if code.contains("(") && !code.contains(")") { closing.insert(side.clone(), ")") }
                     if body.contains("{") && !body.contains("}") { closing.insert(side.clone(), "}") }
                 }
             }
@@ -218,7 +302,7 @@ pub fn apply(diff: str, plan: Plan) -> Reading {
         rows[i].rendered = move rendered
     }
     guard_imports(lines,mut rows)
-    let issue = validate(lines,rows,pairs)
+    let issue = validate(lines,mut rows,pairs)
     if issue != "" { return bad(issue) }
     let result = Reading {}
     let pending = ""

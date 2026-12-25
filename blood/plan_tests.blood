@@ -33,3 +33,25 @@ test "golden pytest-b4e846616cbb" {
         assert result.text == std.sys.Fs.read_text("../meat/testdata/python/pytest-b4e846616cbb.golden.diff")?
     }
 }
+
+priv fn python_plan(rows: str,plan: Plan) -> str {
+    apply("diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@\n$rows",plan).error
+}
+
+test "hidden definitions stay visible while they are used" {
+    let first = Plan { remove:[Span { start_line:5,end_line:5 }],fold:[],replace:[] }
+    for rows in ["+x = make()\n+y = 1\n+use(x)\n","+x = make()\n+y = 1\n+x.go()\n","+x = make()\n+y = 1\n+use(x.a.b)\n","+x = \"abc\"\n+y = 1\n+use(x)\n","+x = make()\n+x = x.next()\n","+x = make()\n+x.size = 3\n","+self.x = make()\n+use(self.x.y)\n"] {
+        assert python_plan(rows,first).contains("hides definition")
+    }
+    for rows in ["+x = make()\n+y.x()\n","+x = make()\n+use(xx, x_)\n","+x = make()\n+say(\"x\")\n","+x = make()\n+x = other()\n+use(x)\n","+self.x = make()\n+use(self.y)\n"] {
+        assert python_plan(rows,first) == ""
+    }
+}
+
+test "a fold that starts on a comment keeps its function body" {
+    let fold = Plan { remove:[],fold:[Span { start_line:6,end_line:8 }],replace:[] }
+    assert python_plan("+def f(a):\n+    # why\n+    y = a\n+    return y\n",fold) == ""
+    assert python_plan("+def f(a):\n+# why\n+# more\n+# still\n+    return a\n",fold) == ""
+    let removed = Plan { remove:[Span { start_line:6,end_line:8 }],fold:[],replace:[] }
+    assert python_plan("+def f(a):\n+    # why\n+    y = a\n+    return y\n",removed).contains("empty Python suite")
+}

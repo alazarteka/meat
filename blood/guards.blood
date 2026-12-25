@@ -93,7 +93,7 @@ priv fn move_hints(lines: Vec<str>) -> str {
 
 priv fn hidden(row: Row) -> bool { row.auto || row.action == "remove" || row.action == "hidden" }
 
-priv fn validate(lines: Vec<str>,rows: Vec<Row>,pairs: Vec<Pair>) -> str {
+priv fn validate(lines: Vec<str>,mut rows: Vec<Row>,pairs: Vec<Pair>) -> str {
     for pair in pairs {
         for k in 0..pair.size {
             let a = rows[pair.minus+k]
@@ -118,7 +118,7 @@ priv fn validate(lines: Vec<str>,rows: Vec<Row>,pairs: Vec<Pair>) -> str {
     }
     if python {
         for side in ["+","-"] {
-            let issue = python_guard(lines,rows,side)
+            let issue = python_guard(lines,mut rows,side)
             if issue != "" { return issue }
         }
     }

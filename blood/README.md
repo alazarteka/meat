@@ -4,7 +4,7 @@ A native Blood port of [alazarteka/meat](https://github.com/alazarteka/meat/tree
 
 ## Build on Linux
 
-Install [Blood 0.0.19](https://github.com/anomalyco/blood#get-started), Clang 16 or newer, Make, Git and libcurl development headers (7.85+). On Debian, the libcurl package is `libcurl4-openssl-dev`. Online requests load the system `libcurl.so.4`. Optional exe.dev gateway discovery also uses the curl CLI.
+Install [Blood 0.0.22](https://github.com/anomalyco/blood#get-started), Clang 16 or newer, Make, Git and libcurl development headers (7.85+). On Debian, the libcurl package is `libcurl4-openssl-dev`. Online requests load the system `libcurl.so.4`. Optional exe.dev gateway discovery also uses the curl CLI.
 
 From the repository root, build the CLI and try the recorded Flask plan offline.
 
