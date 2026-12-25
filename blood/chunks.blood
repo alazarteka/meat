@@ -113,7 +113,7 @@ priv fn partition(diff: str,budget: u64) -> Vec<Piece> {
     out
 }
 
-pub fn abridge_with_model(model: str,root: str,diff: str) -> ResultData needs { Http, std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio } fails { ReviewError } {
+pub fn abridge_with_model(model: str,root: str,diff: str) -> ResultData needs { Http, std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks } fails { ReviewError } {
     let p = provider(model)
     if p.url == "" { fail ReviewError { message:"missing provider configuration" } }
     let a = abridge(p,root,diff,false)
@@ -123,20 +123,33 @@ pub fn abridge_with_model(model: str,root: str,diff: str) -> ResultData needs { 
 
 pub struct ReviewError { message: str }
 
-priv fn abridge(p: Provider,root: str,diff: str,interactive: bool) -> Answer needs { Http, std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio } {
+priv fn abridge(p: Provider,root: str,diff: str,interactive: bool) -> Answer needs { Http, std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks } {
     if diff.len() > 4194304 { return Answer { reading:bad("input over 4 MiB") } }
     let problem = unsupported(diff)
     if problem != "" { return Answer { reading:bad(problem) } }
     let parts = partition(diff,409600)
     if parts.len() == 0 || parts.len() > 32 { return Answer { reading:bad("unable to split into 32 chunks, try a smaller range") } }
+    let workers: u64 = if parts.len() == 1 { 0 } else { std.num.min(parts.len(),CHUNK_WORKERS) }
+    let gate = std.sync.Mutex.new(Gate { limit:workers,max:workers,pooled:workers > 0 })
+    defer { let _ = std.sync.Mutex.into_inner(move gate) }
+    let answers: Vec<Answer> = if workers == 0 { [ask(p,root,parts[0].data,interactive,gate)] } else {
+        std.tasks.for_n_bounded(parts.len(),workers,{ i => compete(p,root,parts[i].data,interactive,gate) })
+    }
+    gate.with { mut g => g.pooled = false }
     let out = Answer {}
     let summaries: Vec<str> = []
     let last: u64 = 0
     let prior: u64 = 0
-    for part in parts {
-        let a = ask(p,root,part.data,interactive)
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if answers[i].again {
+            out.input += answers[i].input
+            out.output += answers[i].output
+            answers[i] = ask(p,root,part.data,interactive,gate)
+        }
+        let a = answers[i]
         let r = a.reading
-        if r.error != "" { return a }
+        if r.error != "" { return a.clone() }
         if !summaries.contains(a.summary) { summaries.push(a.summary.clone()) }
         out.input += a.input
         out.output += a.output

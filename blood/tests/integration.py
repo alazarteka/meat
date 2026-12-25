@@ -6,7 +6,8 @@ import pathlib
 import subprocess
 import tempfile
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 
 binary = pathlib.Path(__file__).resolve().parents[1] / "bin/meat"
 calls = []
@@ -84,6 +85,131 @@ class Mock(BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(data.encode())
+
+
+class ChunkMock(BaseHTTPRequestHandler):
+    """Serves the chunks of one diff at once. server.script(chunk, turn, flying, mock) may answer first."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        s = self.server
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        chunk = int(body["input"][0]["content"].split("+++ b/part")[1][0])
+        turn = (len(body["input"]) - 1) // 2
+        with s.lock:
+            s.flying += 1
+            s.peak = max(s.peak, s.flying)
+            s.seen.append((chunk, turn))
+            flying = s.flying
+        try:
+            status = s.script(chunk, turn, flying)
+        finally:
+            with s.lock:
+                s.flying -= 1
+        if status != 200:
+            self.send_response(status)
+            self.end_headers()
+            return
+        name = "submit" if turn else "read_file"
+        args = dict(
+            plan, summary=f"Part {chunk}", remove=[{"start_line": 5, "end_line": 303}]
+        )
+        item = {
+            "type": "function_call",
+            "call_id": "c",
+            "name": name,
+            "arguments": json.dumps(args if turn else {"path": "config.py"}),
+        }
+        usage = {"input_tokens": 10**chunk, "output_tokens": 1}
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps({"output": [item], "usage": usage}).encode())
+
+
+def chunk_run(script, count=4):
+    """Abridges a diff of count chunks, returning the process, its seconds and the server."""
+    diff = "".join(
+        f"diff --git a/part{i} b/part{i}\n--- a/part{i}\n+++ b/part{i}\n@@ -0,0 +1,300 @@\n"
+        + f"+part_{i} = '{'a' * 1000}'\n" * 300
+        for i in range(count)
+    )
+    with ThreadingHTTPServer(("127.0.0.1", 0), ChunkMock) as s:
+        s.daemon_threads = True
+        s.block_on_close = False
+        s.lock, s.flying, s.peak, s.seen, s.script = threading.Lock(), 0, 0, [], script
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        start = time.monotonic()
+        done = subprocess.run(
+            [binary, "-json", "-model", "gpt-test", "-no-cache"],
+            input=diff,
+            text=True,
+            capture_output=True,
+            timeout=40,
+            env=dict(
+                os.environ,
+                MEAT_CACHE="",
+                OPENAI_API_KEY="demo",
+                OPENAI_BASE_URL=f"http://127.0.0.1:{s.server_port}",
+            ),
+        )
+        s.shutdown()
+        return done, time.monotonic() - start, s
+
+
+def chunk_tests():
+    def merged(done, tokens):
+        assert done.returncode == 0, done.stderr
+        result = json.loads(done.stdout)
+        assert result["summary"] == "Part 0 Part 1 Part 2 Part 3", result["summary"]
+        files = [x for x in result["smart_diff"].splitlines() if x.startswith("diff")]
+        assert files == [f"diff --git a/part{i} b/part{i}" for i in range(4)], files
+        assert result["input_tokens"] == tokens, result["input_tokens"]
+        assert result["output_tokens"] == sum(map(int, str(tokens)))
+
+    # Replies that end in reverse order still merge in diff order. The barrier
+    # only opens once all four chunks are in flight.
+    meet = threading.Barrier(4)
+
+    def reverse(chunk, turn, flying):
+        if turn == 0:
+            meet.wait(15)
+        time.sleep(0.1 * (3 - chunk))
+        return 200
+
+    done, _, s = chunk_run(reverse)
+    merged(done, 2222)
+    assert s.peak == 4 and len(s.seen) == 8
+
+    def crowded(chunk, turn, flying):
+        time.sleep(0.05)
+        return 429 if flying > 1 else 200
+
+    done, _, s = chunk_run(crowded)
+    merged(done, 2222)
+
+    # A chunk that runs out of retries beside its siblings runs again by
+    # itself, and the tokens of its first try still count.
+    failures = [500] * 4
+
+    def flaky(chunk, turn, flying):
+        time.sleep(0.05)
+        return failures.pop() if chunk == 2 and turn == 1 and failures else 200
+
+    done, _, s = chunk_run(flaky)
+    merged(done, 2322)
+    assert not failures and s.seen.count((2, 0)) == 2
+
+    # A permanent failure ends the transfers of the other chunks.
+    def refused(chunk, turn, flying):
+        time.sleep(0.2 if chunk == 1 else 30)
+        return 401
+
+    done, seconds, s = chunk_run(refused)
+    assert done.returncode == 1 and "provider request failed" in done.stderr
+    assert seconds < 5 and len(s.seen) == 4, (seconds, s.seen)
+    print("Concurrent chunks OK")
 
 
 with tempfile.TemporaryDirectory() as wd, HTTPServer(("127.0.0.1", 0), Mock) as server:
@@ -194,3 +320,4 @@ with tempfile.TemporaryDirectory() as wd, HTTPServer(("127.0.0.1", 0), Mock) as 
         assert b"demo" not in bad.stderr
     print("Transient retry and permanent failure OK")
     server.shutdown()
+chunk_tests()

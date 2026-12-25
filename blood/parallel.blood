@@ -1,0 +1,133 @@
+namespace meat
+
+// Chunks of an oversized diff are independent runs that mostly wait for
+// replies, so up to CHUNK_WORKERS run at once. Company must never fail a run that
+// would have succeeded alone: a rejection slows every chunk down, and a chunk
+// that failed while competing gets one more run by itself.
+priv const CHUNK_WORKERS: u64 = 8
+
+// Providers meter tokens per minute, so a burst can get a request rejected well
+// after its siblings finished.
+priv const CONTENTION_WINDOW: u64 = 60000000000
+
+// Admits the model calls of concurrent chunks. A rejected call pauses them all
+// and halves how many may be in flight, steady success raises that one by one.
+// So rejections end: at one call at a time, post's bounded retries apply.
+priv struct Gate {
+    limit: u64 = 0       // calls allowed in flight, 0 for a diff that is one chunk
+    max: u64 = 0
+    pooled: bool = false // chunks are running side by side
+    stop: bool = false   // a chunk failed for good
+    answered: bool = false
+    drain: bool = false  // out of retries before any answer, so later chunks wait to run alone
+    flying: u64 = 0
+    round: u64 = 0       // bumped by each shrink, so one burst shrinks once
+    streak: u64 = 0      // shrinks since the last success, for backoff
+    successes: u64 = 0   // since the limit last changed
+    resume: u64 = 0      // no admissions before this
+    shared: u64 = 0      // last moment two calls were in flight, 0 for never
+}
+
+// Whether calls overlapped shortly before a moment, or have since.
+priv fn contended(g: Gate,since: u64) -> bool { g.flying > 1 || (g.shared > 0 && since < g.shared+CONTENTION_WINDOW) }
+
+priv fn admit(mut g: Gate,now: u64) -> Option<u64> {
+    if now < g.resume || g.flying >= g.limit { return .None }
+    g.flying += 1
+    if g.flying > 1 { g.shared = now }
+    .Some(g.round)
+}
+
+priv fn settle(mut g: Gate,round: u64,reply: Reply,now: u64) {
+    if g.flying > 1 { g.shared = now }
+    g.flying -= 1
+    if reply.throttled {
+        if round == g.round {
+            g.round += 1
+            g.streak += 1
+            g.successes = 0
+            g.limit = std.num.max(1,g.limit/2)
+        }
+        // The streak is 0 when a sibling succeeded since this call's round.
+        let steps: [u64; 5] = [1,1,2,4,8]
+        g.resume = std.num.max(g.resume,now+std.num.max(reply.hint,steps[std.num.min(g.streak,4)]*1000000000))
+    } else if reply.text != "" {
+        g.answered = true
+        g.streak = 0
+        g.successes += 1
+        // Several rounds at this level first, a wrong probe costs every chunk a pause.
+        if g.limit < g.max && g.successes >= 4*g.limit { g.limit += 1; g.successes = 0 }
+    }
+}
+
+priv fn stopped(gate: std.sync.Mutex<Gate>) -> bool { gate.with { g => g.stop } }
+
+priv fn pause(gate: std.sync.Mutex<Gate>,ns: u64) needs { std.sys.Clock } {
+    let end = std.sys.Clock.now()+ns
+    while !stopped(gate) {
+        let now = std.sys.Clock.now()
+        if now >= end { break }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(end-now,20000000)))
+    }
+}
+
+// One model call. Among siblings it waits its turn first and repeats when
+// throttled. That time isn't the chunk's own, so its deadline moves back.
+priv fn call(p: Provider,body: str,mut deadline: u64,gate: std.sync.Mutex<Gate>,mut buf: std.bytes.Bytes) -> Reply needs { Http,std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let left = if start < deadline { deadline-start } else { 0 }
+    if !gate.with({ g => g.pooled }) { return post(p,body,left,gate,mut buf) }
+    while !stopped(gate) {
+        let now = std.sys.Clock.now()
+        let .Some(round) = gate.with { mut g => admit(mut g,now) } else { pause(gate,5000000); continue }
+        deadline = now+left
+        let reply = post(p,body,left,gate,mut buf)
+        let end = std.sys.Clock.now()
+        gate.with { mut g => settle(mut g,round,reply,end) }
+        if !reply.throttled { return reply }
+    }
+    Reply {}
+}
+
+// Runs a chunk beside its siblings. A failure that company can't explain stops them.
+priv fn compete(p: Provider,root: str,diff: str,interactive: bool,gate: std.sync.Mutex<Gate>) -> Answer needs { Http,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio } {
+    if gate.with({ g => g.drain }) { return Answer { again:true } }
+    let start = std.sys.Clock.now()
+    let a = ask(p,root,diff,interactive,gate)
+    if a.reading.error != "" {
+        a.again = gate.with { mut g =>
+            if !(a.late && contended(g,start)) { g.stop = true }
+            if !g.answered { g.drain = true }
+            !g.stop
+        }
+    }
+    a
+}
+
+test "gate shrinks once per burst, honours hints and regrows slowly" {
+    let g = Gate { limit:8,max:8,pooled:true }
+    let sec: u64 = 1000000000
+    for i in 0..8 { assert admit(mut g,sec) == .Some(0) }
+    assert admit(mut g,sec).is_none() && contended(g,sec)
+    for i in 0..8 { settle(mut g,0,Reply { throttled:true,hint:3*sec },2*sec) }
+    assert g.limit == 4 && g.round == 1 && g.flying == 0
+    assert admit(mut g,5*sec-1).is_none() && admit(mut g,5*sec) == .Some(1)
+    settle(mut g,1,Reply { throttled:true },5*sec)
+    assert g.limit == 2 && g.resume == 7*sec
+    for i in 0..8 {
+        assert g.limit == 2 && admit(mut g,8*sec).is_some()
+        settle(mut g,2,Reply { text:"ok" },8*sec)
+    }
+    assert g.limit == 3 && g.streak == 0
+    for i in 0..5 {
+        assert admit(mut g,99*sec).is_some()
+        settle(mut g,g.round,Reply { throttled:true },99*sec)
+        g.resume = 0
+    }
+    assert g.limit == 1 && !contended(g,99*sec)
+    g.round += 1
+    g.streak = 0
+    assert admit(mut g,99*sec).is_some()
+    settle(mut g,g.round-1,Reply { throttled:true },99*sec)
+    assert g.limit == 1 && g.resume == 100*sec
+}

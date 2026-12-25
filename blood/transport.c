@@ -1,8 +1,10 @@
 // Linux bridge to the system libcurl. Resolve on first network use so
 // offline replays and cache hits don't load libcurl and its TLS libraries.
+#define _GNU_SOURCE
 #include <curl/curl.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,7 +58,23 @@ static int dropped(CURLcode rc) {
     }
 }
 
-// Positive return = length. -1 = retryable. 0 = permanent failure.
+// Set on the threads of concurrent transfers, where it asks for an early end.
+static _Thread_local atomic_int *cancel;
+static int cancelled(void *context, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d) {
+    (void)a; (void)b; (void)c; (void)d;
+    return atomic_load((atomic_int *)context);
+}
+
+// A provider asking for a slower pace: -2 less the seconds of its Retry-After.
+// OpenAI also answers 429 when out of credit, where no pace helps.
+static int64_t throttled(CURL *easy, const struct output *body) {
+    curl_off_t wait = 0;
+    if (memmem(body->data, body->used, "insufficient_quota", 18)) return -1;
+    if (info(easy, CURLINFO_RETRY_AFTER, &wait) != CURLE_OK || wait < 0) wait = 0;
+    return -2 - (int64_t)(wait < 86400 ? wait : 86400);
+}
+
+// Positive return = length. -1 = retryable. Below -1 = throttled. 0 = permanent failure.
 // The calling Blood function owns all slices throughout this synchronous call.
 int64_t meat_post(const char *url, size_t url_len, const char *auth, size_t auth_len,
                   const char *data, size_t len, uint64_t timeout_ms, uint64_t anthropic,
@@ -91,6 +109,11 @@ int64_t meat_post(const char *url, size_t url_len, const char *auth, size_t auth
     SET(CURLOPT_POSTFIELDS, data);
     SET(CURLOPT_WRITEFUNCTION, receive);
     SET(CURLOPT_WRITEDATA, &buffer);
+    if (cancel) {
+        SET(CURLOPT_XFERINFOFUNCTION, cancelled);
+        SET(CURLOPT_XFERINFODATA, cancel);
+        SET(CURLOPT_NOPROGRESS, 0L);
+    }
 #undef SET
     CURLcode rc = perform(easy);
     long status = 0;
@@ -98,7 +121,8 @@ int64_t meat_post(const char *url, size_t url_len, const char *auth, size_t auth
     int refused = status >= 400 && status < 500 && status != 408 && status != 429;
     if (rc == CURLE_OK) {
         if (status == 200 && buffer.used) result = (int64_t)buffer.used;
-        else if (status == 200 || status == 408 || status == 429 || status >= 500) result = -1;
+        else if (status == 429 || status == 503 || status == 529) result = throttled(easy, &buffer);
+        else if (status == 200 || status == 408 || status >= 500) result = -1;
     } else if (!refused && dropped(rc)) result = -1;
 done:
     cleanup(easy);
@@ -106,4 +130,61 @@ done:
     free(credential);
     free(address);
     return result;
+}
+
+// One transfer on its own thread, for callers that can't block. It owns copies
+// of its inputs, since Blood only lends slices for the length of a call.
+struct job {
+    pthread_t thread;
+    atomic_int cancel, done;
+    size_t url_len, auth_len, len, cap;
+    uint64_t timeout_ms, anthropic;
+    int64_t result;
+    unsigned char *reply;
+    char text[];
+};
+
+static void *run_job(void *context) {
+    struct job *job = context;
+    const char *auth = job->text + job->url_len, *data = auth + job->auth_len;
+    cancel = &job->cancel;
+    job->result = meat_post(job->text, job->url_len, auth, job->auth_len, data, job->len,
+                            job->timeout_ms, job->anthropic, job->reply, job->cap);
+    atomic_store(&job->done, 1);
+    return NULL;
+}
+
+// Returns a handle for meat_poll and meat_take, or 0 if no thread can start.
+int64_t meat_start(const char *url, size_t url_len, const char *auth, size_t auth_len,
+                   const char *data, size_t len, uint64_t timeout_ms, uint64_t anthropic, uint64_t cap) {
+    struct job *job = calloc(1, sizeof(*job) + url_len + auth_len + len);
+    if (!job) return 0;
+    job->url_len = url_len, job->auth_len = auth_len, job->len = len, job->cap = cap;
+    job->timeout_ms = timeout_ms, job->anthropic = anthropic;
+    if (url_len) memcpy(job->text, url, url_len);
+    if (auth_len) memcpy(job->text + url_len, auth, auth_len);
+    if (len) memcpy(job->text + url_len + auth_len, data, len);
+    job->reply = malloc(cap);
+    if (job->reply && pthread_create(&job->thread, NULL, run_job, job) == 0) return (int64_t)(intptr_t)job;
+    free(job->reply);
+    free(job);
+    return 0;
+}
+
+// INT64_MIN while the transfer runs, then its meat_post result. A cancelled
+// transfer still has to be polled to its end.
+int64_t meat_poll(int64_t handle, uint64_t stop) {
+    struct job *job = (struct job *)(intptr_t)handle;
+    if (stop) atomic_store(&job->cancel, 1);
+    return atomic_load(&job->done) ? job->result : INT64_MIN;
+}
+
+// Copies the reply out and frees the finished transfer.
+int64_t meat_take(int64_t handle, unsigned char *dest, size_t cap) {
+    struct job *job = (struct job *)(intptr_t)handle;
+    pthread_join(job->thread, NULL);
+    if (job->result > 0 && (size_t)job->result <= cap) memcpy(dest, job->reply, (size_t)job->result);
+    free(job->reply);
+    free(job);
+    return 0;
 }

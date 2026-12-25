@@ -63,6 +63,7 @@ The 0.2.0 release changes the cache version so results made before the validator
 | `guards.blood`, `python.blood`, `imports.blood` | Moved blocks, Python suites and imports |
 | `chunks.blood` | Splitting, merging, token counts and the public `abridge_with_model` entry point |
 | `agent.blood`, `system.blood` | Model conversation, tool dispatch, repository context |
+| `parallel.blood` | Running up to 8 chunks at once, slowing them together when the provider pushes back |
 | `transport.blood`, `transport.c` | Bounded requests, retries and libcurl adapter |
 | `prompts.blood` | Embedded upstream rubric, user prompts and tool schemas |
 
