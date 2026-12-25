@@ -4,6 +4,18 @@ pub extern service Http {
     fn send(url: [u8],auth: [u8],body: [u8],timeout_ms: u64,anthropic: u64,mut output: [u8]) -> i64 = "meat_post";
 }
 
+// A close can also look like a normal end of the body. An event stream is whole
+// only once it has said how the response ended.
+priv fn cut_off(reply: str) -> bool {
+    if !reply.starts_with("data:") && !reply.starts_with("event:") { return false }
+    for line in reply.lines() {
+        if !line.starts_with("data:") { continue }
+        let kind = field(std.json.Cursor.new(line[5..line.len()]),"type")
+        if kind == "response.completed" || kind == "response.incomplete" || kind == "response.failed" || kind == "error" { return false }
+    }
+    true
+}
+
 priv fn post(p: Provider,body: str,timeout: u64,mut buf: std.bytes.Bytes) -> str needs { Http,std.sys.Env,std.sys.Clock } {
     let key = env(p.key)
     let auth = ""
@@ -20,11 +32,22 @@ priv fn post(p: Provider,body: str,timeout: u64,mut buf: std.bytes.Bytes) -> str
         let ms = (deadline-now+999999)/1000000
         let n = Http.send(p.url,auth,body,ms,if p.anth { 1 } else { 0 },mut buf.slice_mut(0,limit))
         if n > 0 && n.to_u64() <= limit {
-            return std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? ""
-        }
-        if n != -1 || attempt == 3 || std.sys.Clock.now()+backoff >= deadline { break }
+            let reply = std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? ""
+            if !cut_off(reply) { return reply }
+        } else if n != -1 { break }
+        if attempt == 3 || std.sys.Clock.now()+backoff >= deadline { break }
         std.sys.Clock.sleep(std.time.millis(backoff.to_i64()/1000000))
         backoff *= 2
     }
     ""
+}
+
+test "event stream cut off" {
+    let item = "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{}}\n\n"
+    assert cut_off(item)
+    assert cut_off("${item}data: {\"type\":\"response.comp")
+    for kind in ["response.completed","response.incomplete","response.failed","error"] {
+        assert !cut_off("${item}data: {\"type\":\"$kind\"}\n\n")
+    }
+    assert !cut_off("{\"content\":[]}")
 }

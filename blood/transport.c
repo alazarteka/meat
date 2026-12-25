@@ -42,6 +42,20 @@ static size_t receive(char *ptr, size_t width, size_t count, void *context) {
     return n;
 }
 
+// Failures of the connection rather than of the request: worth another try.
+// Certificate errors, bad URLs and oversized replies are not among them.
+static int dropped(CURLcode rc) {
+    switch (rc) {
+    case CURLE_COULDNT_RESOLVE_HOST: case CURLE_COULDNT_CONNECT:
+    case CURLE_SSL_CONNECT_ERROR: case CURLE_OPERATION_TIMEDOUT:
+    case CURLE_SEND_ERROR: case CURLE_RECV_ERROR:
+    case CURLE_GOT_NOTHING:   // closed without a reply
+    case CURLE_PARTIAL_FILE:  // closed inside the body
+    case CURLE_HTTP2: case CURLE_HTTP2_STREAM: return 1;
+    default: return 0;
+    }
+}
+
 // Positive return = length. -1 = retryable. 0 = permanent failure.
 // The calling Blood function owns all slices throughout this synchronous call.
 int64_t meat_post(const char *url, size_t url_len, const char *auth, size_t auth_len,
@@ -80,11 +94,12 @@ int64_t meat_post(const char *url, size_t url_len, const char *auth, size_t auth
 #undef SET
     CURLcode rc = perform(easy);
     long status = 0;
-    if (rc == CURLE_OK && info(easy, CURLINFO_RESPONSE_CODE, &status) == CURLE_OK) {
-        if (status == 200) result = (int64_t)buffer.used;
-        else if (status == 408 || status == 429 || status >= 500) result = -1;
-    } else if (rc == CURLE_COULDNT_CONNECT || rc == CURLE_COULDNT_RESOLVE_HOST ||
-               rc == CURLE_OPERATION_TIMEDOUT || rc == CURLE_RECV_ERROR) result = -1;
+    info(easy, CURLINFO_RESPONSE_CODE, &status);
+    int refused = status >= 400 && status < 500 && status != 408 && status != 429;
+    if (rc == CURLE_OK) {
+        if (status == 200 && buffer.used) result = (int64_t)buffer.used;
+        else if (status == 200 || status == 408 || status == 429 || status >= 500) result = -1;
+    } else if (!refused && dropped(rc)) result = -1;
 done:
     cleanup(easy);
     free_list(headers);

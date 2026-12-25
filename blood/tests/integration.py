@@ -12,6 +12,17 @@ binary = pathlib.Path(__file__).resolve().parents[1] / "bin/meat"
 calls = []
 plan = {"remove": [], "fold": [], "replace": [], "summary": "Change the limit"}
 
+# What the client has received when the server closes the connection.
+event = b'data: {"type": "response.output_item.done", "item": {}}\n\n'
+partial = {
+    "no reply": b"",
+    "inside length": b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n" + event,
+    "inside chunk": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3e7\r\n"
+    + event,
+    "inside stream": b"HTTP/1.1 200 OK\r\n\r\n" + event,
+    "inside refusal": b"HTTP/1.1 401 No\r\nContent-Length: 999\r\n\r\n{",
+}
+
 
 class Mock(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -19,8 +30,12 @@ class Mock(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        if self.server.failures:
-            self.send_response(self.server.failures.pop(0))
+        failure = self.server.failures.pop(0) if self.server.failures else None
+        if failure in partial:
+            self.wfile.write(partial[failure])
+            return
+        if failure:
+            self.send_response(failure)
             self.end_headers()
             return
         calls.append(body)
@@ -156,17 +171,26 @@ with tempfile.TemporaryDirectory() as wd, HTTPServer(("127.0.0.1", 0), Mock) as 
         == plan["summary"]
     )
     assert len(calls) == 4 and not server.failures
-    server.failures = [401]
-    calls.clear()
-    bad = subprocess.run(
-        [binary, "-json", "-model", "gpt-test", "-no-cache", "HEAD"],
-        check=False,
-        cwd=wd,
-        env=env,
-        capture_output=True,
-        timeout=10,
-    )
-    assert bad.returncode == 1 and not calls and not server.failures
-    assert b"demo" not in bad.stderr
+    for model, last in [("gpt-test", "inside stream"), ("claude-test", "no reply")]:
+        # None answers normally, so every turn loses one connection.
+        server.failures = ["no reply", None, "inside length", None, "inside chunk"]
+        server.failures += [None, last]
+        calls.clear()
+        run(binary, "-json", "-model", model, "-no-cache", "HEAD")
+        assert len(calls) == 4 and not server.failures
+    print("Dropped connection retry OK")
+    for failure in [401, "inside refusal"]:
+        server.failures = [failure]
+        calls.clear()
+        bad = subprocess.run(
+            [binary, "-json", "-model", "gpt-test", "-no-cache", "HEAD"],
+            check=False,
+            cwd=wd,
+            env=env,
+            capture_output=True,
+            timeout=10,
+        )
+        assert bad.returncode == 1 and not calls and not server.failures
+        assert b"demo" not in bad.stderr
     print("Transient retry and permanent failure OK")
     server.shutdown()
