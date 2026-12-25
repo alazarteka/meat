@@ -2,5 +2,9 @@ Package {
     name: "meat"
     version: "0.2.0"
     entry: "meat.main"
-    ffi: Ffi { symbols: ["meat_post", "meat_start", "meat_poll", "meat_take"], linux: Link { c_sources: ["transport.c"], libs: ["dl", "pthread"] } }
+    ffi: Ffi {
+        symbols: ["meat_post", "meat_start", "meat_poll", "meat_take"]
+        common: Link { c_sources: ["transport.c"] }
+        linux: Link { libs: ["dl", "pthread"] }
+    }
 }
