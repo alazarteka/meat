@@ -192,7 +192,7 @@ priv fn ask(p: Provider,root: str,piece: Piece,interactive: bool,gate: std.sync.
         best.late = response.late
         if response.text == "" { problem = "provider request failed: ${response.error}"; break }
         let reply = unpack(response.text)
-        if reply.error != "" { problem = "provider request failed: ${reply.error}"; break }
+        if reply.error != "" { problem = "provider request failed: ${without_key(p,reply.error)}"; break }
         let c = std.json.Cursor.new(reply.body)
         if (try c.field("usage")) is .Ok(u) {
             best.input += u.u64_or("input_tokens",0) ?? 0
