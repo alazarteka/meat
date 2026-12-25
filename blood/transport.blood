@@ -65,8 +65,7 @@ priv fn post(p: Provider,body: str,timeout: u64,gate: std.sync.Mutex<Gate>,mut b
             error = "stream ended without a final response event"
         } else {
             error = "${if p.anth { "anthropic" } else { "openai" }} ${failure(buf)}"
-            // A provider may quote the key it refused.
-            for word in p.auth.split(" ") { if word.len() > 3 && word != "Authorization:" && word != "x-api-key:" && word != "Bearer" { error = error.replace(word,"[key]") } }
+            error = without_key(p,error)
         }
         if n == 0 { return Reply { error:move error } }
         now = std.sys.Clock.now()
@@ -83,6 +82,15 @@ priv fn post(p: Provider,body: str,timeout: u64,gate: std.sync.Mutex<Gate>,mut b
         if hint == 0 { attempt += 1; backoff *= 2 }
     }
     Reply { late:true,error:move error }
+}
+
+// A provider may quote the key it refused.
+priv fn without_key(p: Provider,error: str) -> str {
+    let out = error.clone()
+    for word in p.auth.split(" ") {
+        if word.len() > 3 && word != "Authorization:" && word != "x-api-key:" && word != "Bearer" { out = out.replace(word,"[key]") }
+    }
+    out
 }
 
 // The C side leaves the reason for a failure in the buffer, ending in a zero.

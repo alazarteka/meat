@@ -35,6 +35,10 @@ class Script(BaseHTTPRequestHandler):
             return
         name, value = step
         usage = {"input_tokens": 100, "output_tokens": 10}
+        if name == "error":
+            reply = {"type": "error", "status": "failed", "error": {"message": value}}
+            self.wfile.write(json.dumps(reply).encode())
+            return
         if name == "text":
             block = {"type": "text", "text": value}
             item = {"type": "message", "role": "assistant"}
@@ -95,6 +99,9 @@ for model in ["gpt-test", "claude-test"]:
     assert json.loads(done.stdout)["summary"] == "Short"
     last = seen[1]["messages" if model[0] == "c" else "input"][-1]
     assert last["role"] == "user" and "Call preview_plan or submit" in json.dumps(last)
+    # A provider's own words are shown, but not a key it quotes.
+    done, _ = talk([("error", "refused key demo")], model)
+    assert done.returncode == 1 and "refused key [key]" in done.stderr, done.stderr
 print("Refinement, draft and reminder OK")
 
 _, seen = talk([draft, ("submit", short)])

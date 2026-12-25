@@ -15,7 +15,8 @@ priv fn abridge(p: Provider,root: str,diff: str,progress: Progress) -> Answer ne
     if diff.len() > 4194304 { return Answer { reading:bad(too_large()) } }
     let problem = unsupported(diff)
     if problem != "" { return Answer { reading:bad(problem) } }
-    let cuts = if single(diff,PIECE_LIMIT) { Cuts { pieces:[Piece { data:diff.clone(),moves:moved_blocks(diff) }] } } else { split(diff,PIECE_LIMIT) }
+    let fits = single(diff,PIECE_LIMIT)
+    let cuts = if fits { Cuts { pieces:[Piece { data:diff.clone(),moves:moved_blocks(diff) }] } } else { split(diff,PIECE_LIMIT) }
     if cuts.error != "" { return Answer { reading:bad(cuts.error) } }
     let parts: Vec<Piece> = []
     for piece in cuts.pieces { if !piece.prose { parts.push(piece.clone()) } }
@@ -27,7 +28,7 @@ priv fn abridge(p: Provider,root: str,diff: str,progress: Progress) -> Answer ne
     let answers: Vec<Answer> = if workers == 0 { [ask(p,root,parts[0],progress,gate)] } else {
         std.tasks.for_n_bounded(parts.len(),workers,{ i => compete(p,root,parts[i],numbered(progress,i,parts.len()),gate) })
     }
-    if workers == 0 { return answers[0].clone() }
+    if fits { return answers[0].clone() }
     gate.with { mut g => g.pooled = false }
     for i in 0..parts.len() {
         if answers[i].again {
