@@ -302,7 +302,7 @@ pub fn apply(diff: str, plan: Plan) -> Reading {
         rows[i].rendered = move rendered
     }
     guard_imports(lines,mut rows)
-    let issue = validate(lines,rows,pairs)
+    let issue = validate(lines,mut rows,pairs)
     if issue != "" { return bad(issue) }
     let result = Reading {}
     let pending = ""

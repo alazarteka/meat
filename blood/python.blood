@@ -80,12 +80,15 @@ priv fn omitted(row: Row) -> bool {
 }
 
 // Look only as far as the current hunk. A signature-only patch is legal
-// when the original did not show the function body either.
-priv fn anchor_issue(lines: Vec<str>,rows: Vec<Row>,start: u64,decorator: bool) -> str {
+// when the original did not show the function body either. A suite emptied only
+// by automatic removal is not the plan's fault: keep its shape with a placeholder.
+priv fn anchor_issue(lines: Vec<str>,mut rows: Vec<Row>,start: u64,decorator: bool,shown: bool) -> str {
     let depth: i64 = 0
     let level = indent(source_body(lines[start]))
     let complete = false
     let original = false
+    let edited = false
+    let first = lines.len()
     let removed = omitted(rows[start])
     for i in start..lines.len() {
         if rows[i].hunk != rows[start].hunk { break }
@@ -117,8 +120,12 @@ priv fn anchor_issue(lines: Vec<str>,rows: Vec<Row>,start: u64,decorator: bool) 
             if removed { return "hidden Python suite owner at ${start+1}" }
             return ""
         }
+        if !rows[i].auto { edited = true } else if first == lines.len() { first = i }
     }
-    if original && !removed { return "empty Python suite on line ${start+1}" }
+    if original && !removed {
+        if edited { return "empty Python suite on line ${start+1}" }
+        if shown { placeholder(lines,mut rows,first) }
+    }
     ""
 }
 
@@ -167,12 +174,15 @@ priv fn used_name(code: str,defs: Set<str>) -> str {
     ""
 }
 
-priv fn python_guard(lines: Vec<str>,rows: Vec<Row>,side: str) -> str {
+priv fn python_guard(lines: Vec<str>,mut rows: Vec<Row>,side: str) -> str {
     let defs: Set<str> = Set.new()
     let triple: u8 = 0
     let active: Set<u64> = Set.new()
+    // Hunks that change only imports are never shown. Ignore definitions and uses there.
+    let behavioral: Set<u64> = Set.new()
     for row in rows {
         if row.py && row.mark != " " && !hidden(row) { let _ = active.insert(row.hunk) }
+        if row.py && row.mark != " " && !row.auto { let _ = behavioral.insert(row.hunk) }
     }
     let joined = false
     let previous = false
@@ -191,8 +201,8 @@ priv fn python_guard(lines: Vec<str>,rows: Vec<Row>,side: str) -> str {
         triple = lex.triple
         let clean = lex.code
         let omit = omitted(row)
-        if joined && omit != previous { return "broken Python continuation on line ${i+1}" }
-        joined = clean.ends_with("\\")
+        if joined && !row.auto && omit != previous { return "broken Python continuation on line ${i+1}" }
+        joined = clean.ends_with("\\") && !row.auto && row.action != "placeholder"
         if active.contains(row.hunk) && omit && !previous && !balanced_region(lines,rows,i,side,before) {
             return "hidden region crosses Python boundary at ${i+1}"
         }
@@ -202,29 +212,33 @@ priv fn python_guard(lines: Vec<str>,rows: Vec<Row>,side: str) -> str {
             if projected.boundaries != lex.boundaries { return "changed Python expression or string boundary" }
         }
         if side == "-" || row.auto || before != 0 || clean == "" { continue }
-        if clean.starts_with("@") || header(clean) {
+        if row.action != "placeholder" && (clean.starts_with("@") || header(clean)) {
             if row.action == "replace" || row.action == "fold" || row.action == "hidden" {
                 return "cannot shorten Python structural anchor at ${i+1}"
             }
-            let issue = anchor_issue(lines,rows,i,clean.starts_with("@"))
+            let shown = active.contains(row.hunk)
+            let issue = anchor_issue(lines,mut rows,i,clean.starts_with("@"),shown)
             if issue != "" { return issue }
         }
         let target = assigned(clean)
+        let known = behavioral.contains(rows[i].hunk)
         if omit {
-            if target != "" { let _ = defs.insert(target) }
+            if target != "" && known { let _ = defs.insert(target) }
             continue
         }
         if defs.len() == 0 { continue }
-        let src = if row.action == "replace" { scan_python(source_body(row.rendered),before).code } else { clean.clone() }
-        // Assigning to a name is not a use of it, but x.attr = 1 uses x.
-        let assigning = target != "" && src.starts_with(target)
-        let from = if assigning { target.len() } else { 0 }
-        let name = used_name(src[from..src.len()],defs)
-        if name == "" && assigning {
-            let dot = target.find(".") ?? 0
-            if dot > 0 { name = used_name(target[0..dot],defs) }
+        if known && rows[i].action != "placeholder" {
+            let src = if rows[i].action == "replace" { scan_python(source_body(rows[i].rendered),before).code } else { clean.clone() }
+            // Assigning to a name is not a use of it, but x.attr = 1 uses x.
+            let assigning = target != "" && src.starts_with(target)
+            let from = if assigning { target.len() } else { 0 }
+            let name = used_name(src[from..src.len()],defs)
+            if name == "" && assigning {
+                let dot = target.find(".") ?? 0
+                if dot > 0 { name = used_name(target[0..dot],defs) }
+            }
+            if name != "" { return "hides definition $name used on line ${i+1}" }
         }
-        if name != "" { return "hides definition $name used on line ${i+1}" }
         if target != "" { let _ = defs.remove(target) }
     }
 

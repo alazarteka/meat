@@ -117,6 +117,61 @@ test "Rust complete use section" {
     assert r.text.contains("+consume(value)")
 }
 
+// Rows removed automatically must not reject a plan or leave a suite empty.
+
+test "suites emptied by automatic import removal keep their shape" {
+    let cases = [
+        ["     try:\n-        import a\n+        import b\n     except ImportError as e:\n-        raise A(e)\n+        raise B(e)\n","     try:\n+        ...\n     except ImportError as e:\n"],
+        ["+def make():\n+    # Comment first.\n+    from a import (\n+        b,\n+    )\n","+def make():\n+    # Comment first.\n+    ...\n"],
+        ["+with open(\n+    path,\n+):  # Trailing comment\n+    import a\n+work()\n","+):  # Trailing comment\n+    ...\n+work()\n"],
+        ["+def make():\n+    if TYPE_CHECKING:\n+        import a\n+work()\n","+def make():\n+    ...\n+work()\n"]
+    ]
+    for case in cases {
+        let r = apply("diff --git a/a.py b/a.py\n@@\n${case[0]}",Plan { remove:[],fold:[],replace:[] })
+        assert r.error == ""
+        assert r.text.contains(case[1])
+        assert !r.text.contains("import a") && !r.text.contains("import b")
+    }
+}
+
+test "import-only hunks are dropped without a suite error" {
+    let r = apply("diff --git a/a.py b/a.py\n@@\n try:\n-    import a\n+    import b\n except ImportError:\n@@\n+work()\n",Plan { remove:[],fold:[],replace:[] })
+    assert r.text == "diff --git a/a.py b/a.py\n@@\n+work()\n"
+}
+
+test "suites emptied by the plan are still rejected" {
+    let s = "diff --git a/a.py b/a.py\n@@\n+def make():\n+    # Comment first.\n+    import a\n+    work()\n+other()\n"
+    let p = Plan { remove:[Span {start_line:6,end_line:6}],fold:[],replace:[] }
+    assert apply(s,p).error == "empty Python suite on line 3"
+    p.remove = [Span {start_line:4,end_line:5}]
+    assert apply(s,p).error == ""
+}
+
+test "no-newline marker leaves with its import" {
+    let r = apply("diff --git a/a.py b/a.py\n@@\n+work()\n+import a\n\\ No newline at end of file\n",Plan { remove:[],fold:[],replace:[] })
+    assert r.text == "diff --git a/a.py b/a.py\n@@\n+work()\n"
+    let s = "diff --git a/a.py b/a.py\n@@\n+work()\n+done()\n\\ No newline at end of file\n"
+    assert apply(s,Plan { remove:[Span {start_line:4,end_line:4}],fold:[],replace:[] }).error.contains("no-newline")
+}
+
+test "plans may drop a complete import-only hunk" {
+    let s = "diff --git a/a.py b/a.py\n@@\n from a import b, \\\n     c\n+import d\n log = get()\n@@\n+tag = 1\n+log(tag)\n"
+    let p = Plan { remove:[Span {start_line:2,end_line:6}],fold:[],replace:[] }
+    assert apply(s,p).text == "diff --git a/a.py b/a.py\n@@\n+tag = 1\n+log(tag)\n"
+    p.remove.push(Span {start_line:8,end_line:8})
+    assert apply(s,p).error == "hides definition tag used on line 9"
+    // The definition stays protected when its hunk also changes behavior.
+    let mixed = s.replace("+import d\n","+import d\n+work()\n")
+    p.remove = [Span {start_line:7,end_line:7}]
+    assert apply(mixed,p).error == "hides definition log used on line 10"
+}
+
+test "placeholders do not use the names they hide" {
+    let r = apply("diff --git a/a.py b/a.py\n@@\n-old()\n+json = None\n+def load():\n+    import json\n+work()\n",Plan { remove:[Span {start_line:4,end_line:4}],fold:[],replace:[] })
+    assert r.error == ""
+    assert r.text.contains("+def load():\n+    ...\n+work()")
+}
+
 test "rows are imports by shape, not by first word" {
     for s in ["import os","import os.path as p, sys","import os  # noqa","import a, \\","import qualified Data.Map as M","import java.util.List;","import a.b.*","import a.b.{C, D}","import \"fmt\"","import f \"fmt\"","import (","import x from './y'","import x from \"https://a.b/c.js\"","import {","import type { A } from \"./a\"; // types",
         "from a import b","from . import (","from .a import b as c, d","from a import *  # noqa","use a::b;","pub use a::{","use Foo\\Bar;","#include <a.h>","# include \"a.h\"","#import <A/A.h>","require 'json'","require(\"./a\");","using System;","const a = require('b').c;","const { a } = require('b')"] { assert imported(s,true) }
