@@ -45,6 +45,8 @@ The test server listens on loopback with dummy keys. It exercises OpenAI Respons
 
 The 0.2.0 release changes the cache version so results made before the validator fixes are recomputed. Library callers using `abridge_with_model` also need to provide the `Http` service, as in `main.blood`.
 
+`testdata/splits.jsonl` holds 45 diffs that the Go tests split, with a size limit and the exact pieces Go cut. The Blood tests require the same pieces, and check that merging them shows what the whole diff would.
+
 ## Settings and data handling
 
 - `-model` overrides `MEAT_MODEL`. The upstream default is `gpt-5.6-sol`. Choose a model available to your account. IDs beginning with `claude-` or `anthropic/claude-` use Anthropic. Others use OpenAI Responses.
@@ -61,7 +63,8 @@ The 0.2.0 release changes the cache version so results made before the validator
 | `volatile.blood` | Ids and dates that a rebase rewrites, for the cache |
 | `plan.blood`, `structure.blood` | Source-coordinate edits, metadata checks and rendering |
 | `guards.blood`, `python.blood`, `imports.blood` | Moved blocks, Python suites and imports |
-| `chunks.blood` | Splitting, merging, token counts and the public `abridge_with_model` entry point |
+| `split.blood` | Cutting an oversized diff between files, hunks or rows that can stand apart |
+| `chunks.blood` | Running and merging the pieces, token counts and the public `abridge_with_model` entry point |
 | `agent.blood`, `system.blood` | Model conversation, tool dispatch, repository context |
 | `parallel.blood` | Running up to 8 chunks at once, slowing them together when the provider pushes back |
 | `transport.blood`, `transport.c` | Bounded requests, retries and libcurl adapter |
@@ -69,6 +72,6 @@ The 0.2.0 release changes the cache version so results made before the validator
 
 ## Compatibility limits
 
-Blood is pre-alpha. This port was tested against local provider simulations. Live provider access, exe.dev discovery and every Git pager configuration remain unverified. The port uses its own parsers, validation messages and tool feedback. Edge cases in nested Python, embedded imports, mixed line endings and moves across chunk boundaries can differ from Go. Oversized inputs are limited to 4 MiB and 32 chunks. A split through a long import block can require a narrower range. The public Blood API takes a model identifier rather than implementing Go's arbitrary model interface.
+Blood is pre-alpha. This port was tested against local provider simulations. Live provider access, exe.dev discovery and every Git pager configuration remain unverified. The port uses its own parsers, validation messages and tool feedback. Edge cases in nested Python, embedded imports and mixed line endings can differ from Go. Oversized inputs are limited to 4 MiB and 32 chunks. The public Blood API takes a model identifier rather than implementing Go's arbitrary model interface.
 
 Ported from Bold Software's Apache-2.0 project. Original prompt text, test cases and fixtures are included under the upstream terms. See [LICENSE](../LICENSE) and the [fixture notes](../meat/testdata/python/README.md).

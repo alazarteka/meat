@@ -180,14 +180,14 @@ test "rows are imports by shape, not by first word" {
 
 test "an import heading does not hide code after the import" {
     let plan = Plan { remove:[],fold:[],replace:[] }
-    let py = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -13,2 +15,5 @@ from app.models import (\n"
+    let py = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ @@ from app.models import (\n"
     let r = apply("$py \n+ADMIN_BYPASS = True\n+limit = charge(10)\n+x = 1\n \n",plan)
     assert r.kept == 3 && r.text.contains("+ADMIN_BYPASS") && r.text.contains("+limit")
     r = apply("${py}     \"Avg\",\n+    \"AnyValue\",\n     \"Count\",\n",plan)
     assert r.kept == 1
     r = apply("$py     First,\n+    Second as S,  # noqa\n-    Third,\n     Last\n )\n+use(S)\n",plan)
     assert r.kept == 1 && r.text.contains("+use(S)") && !r.text.contains("Second") && !r.text.contains("Third")
-    let go = "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -3,4 +3,5 @@ import (\n"
+    let go = "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ @@ import (\n"
     r = apply("$go \t\"fmt\"\n+\tx \"a.com/b\" // why\n \n+\t_ \"embed\"\n )\n+var y = x.Z\n",plan)
     assert r.kept == 1 && r.text.contains("+var y") && !r.text.contains("a.com") && !r.text.contains("embed")
     r = apply("$go type C struct {\n-\tq Old\n+\tq New\n }\n-func F(q Old) {\n+func F(q New) {\n",plan)

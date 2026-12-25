@@ -287,6 +287,15 @@ with tempfile.TemporaryDirectory() as wd, HTTPServer(("127.0.0.1", 0), Mock) as 
     assert answer["smart_diff"].count("+entry_") == 510
     assert answer["elision"] == "kept 510/510 changed lines in 1/1 files"
     assert answer["input_tokens"] == 100 and len(calls) == 10
+    # Cut down to one piece, it still counts against the whole diff.
+    imports = "diff --git a/i.py b/i.py\n--- a/i.py\n+++ b/i.py\n@@ -0,0 +1,18000 @@\n"
+    imports += "".join(f"+import module_{i:020}\n" for i in range(18000))
+    small = "diff --git a/log b/log\n--- a/log\n+++ b/log\n@@ -1 +1 @@\n-a = 1\n+a = 2\n"
+    calls.clear()
+    done = run(binary, "-json", "-model", "gpt-test", input=imports + small)
+    answer = json.loads(done)
+    assert answer["elision"] == "kept 2/18002 changed lines in 1/2 files", answer
+    assert answer["smart_diff"] == small and len(calls) < 10
     print("Large diff merge and refinement OK")
     server.failures = [429]
     calls.clear()

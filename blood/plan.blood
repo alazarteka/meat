@@ -140,6 +140,7 @@ priv struct Row {
 priv fn classify(lines: Vec<str>) -> Vec<Row> {
     let rows: Vec<Row> = []
     let h: u64 = 0
+    let left = Counts {}
     let py = false
     let prose = false
     let go_file = false
@@ -148,17 +149,21 @@ priv fn classify(lines: Vec<str>) -> Vec<Row> {
     for i in 0..lines.len() {
         let s = lines[i]
         let row = Row { rendered: s.clone() }
-        if s.starts_with("--- ") && i+2 < lines.len() && lines[i+1].starts_with("+++ ") && lines[i+2].starts_with("@@") && (s.starts_with("--- a/") || s == "--- /dev/null") { h = 0 }
+        // While a hunk still has rows to come, "--- x" is a deleted "-- x".
+        let source = left.old > 0 || left.new > 0
+        spend(mut left,s)
+        if !source && s.starts_with("--- ") && i+2 < lines.len() && lines[i+1].starts_with("+++ ") && lines[i+2].starts_with("@@") && (s.starts_with("--- a/") || s == "--- /dev/null") { h = 0 }
         if s.starts_with("diff --git ") || (h == 0 && s.starts_with("+++ ")) {
             h = 0
             go_file = s.ends_with(".go")
             prose = s.ends_with(".md") || s.ends_with(".txt") || s.ends_with(".rst")
             py = s.trim().ends_with(".py") || s.trim().ends_with(".pyi")
             closing = Map.new()
-        } else if s == "-- " && i+1 < lines.len() && !lines[i+1].starts_with("+") && !lines[i+1].starts_with("-") && !lines[i+1].starts_with(" ") {
+        } else if !source && s == "-- " && i+1 < lines.len() && !lines[i+1].starts_with("+") && !lines[i+1].starts_with("-") && !lines[i+1].starts_with(" ") {
             h = 0
         } else if s.starts_with("@@") && !s.starts_with("@@@") {
             h = i+1
+            left = hunk_counts(s) ?? Counts {}
             embedded = Map.new()
             closing = Map.new()
             if s.ends_with(" import (") {
@@ -217,12 +222,8 @@ priv fn valid_span(r: Span,n: u64) -> bool {
     r.start_line > 0 && r.start_line <= r.end_line && r.end_line <= n
 }
 
-pub fn apply(diff: str, plan: Plan) -> Reading {
-    let issue_input = unsupported(diff)
-    if issue_input != "" { return bad(issue_input) }
-    let lines = diff.lines()
-    let rows = classify(lines)
-    let pairs = moves(lines,rows)
+// A row that moved together with an import is hidden on both sides.
+priv fn hide_moved_imports(mut rows: Vec<Row>,pairs: Vec<Pair>) {
     for pair in pairs {
         for k in 0..pair.size {
             let a = pair.minus+k
@@ -230,6 +231,19 @@ pub fn apply(diff: str, plan: Plan) -> Reading {
             if rows[a].auto || rows[b].auto { rows[a].auto = true; rows[b].auto = true }
         }
     }
+}
+
+pub fn apply(diff: str, plan: Plan) -> Reading {
+    let issue = unsupported(diff)
+    if issue != "" { return bad(issue) }
+    apply_with(diff,plan,moved_blocks(diff))
+}
+
+// Whether a block moved depends on the whole diff, so a piece of one is told.
+priv fn apply_with(diff: str,plan: Plan,pairs: Vec<Pair>) -> Reading {
+    let lines = diff.lines()
+    let rows = classify(lines)
+    hide_moved_imports(mut rows,pairs)
     let fold_end: Map<u64,u64> = Map.new()
     for r in plan.remove {
         if !valid_span(r,lines.len()) { return bad("invalid remove range") }

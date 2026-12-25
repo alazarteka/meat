@@ -1,118 +1,5 @@
 namespace meat
 
-priv struct Piece { data: str, prefix: str = "", section: u64 = 0 }
-
-priv fn range_start(s: str) -> u64 {
-    if s.len() < 2 { return 1 }
-    std.num.parse_u64(s[1..s.len()].clone().split(",")[0]) ?? 1
-}
-
-priv fn fragment(header: str,body: str,old: u64,new: u64,deletions: u64,additions: u64,id: u64) -> Piece {
-    Piece { data:"$header@@ -$old,$deletions +$new,$additions @@\n$body",prefix:header.clone(),section:id }
-}
-
-// Retain whole files whenever possible. Only split inside a hunk if its
-// numbered form cannot fit on its own, and rebase both sides independently.
-priv fn split_section(mut out: Vec<Piece>,lines: Vec<str>,begin: u64,end: u64,budget: u64) -> bool {
-    let rows = classify(lines)
-    let i = begin
-    let header = ""
-    while i < end && !lines[i].starts_with("@@") { header.push("${lines[i]}\n"); i += 1 }
-    let overhead = header.len()+(i-begin)*8+80
-    if overhead >= budget || i == end { return false }
-    let id = begin+1
-    let group = ""
-    let cost = overhead
-    while i < end {
-        let h = lines[i]
-        let fields = h.split(" ")
-        let old = range_start(fields.get(1) ?? "")
-        let new = range_start(fields.get(2) ?? "")
-        let start = i
-        i += 1
-        let size = h.len()+9
-        while i < end && !lines[i].starts_with("@@") { size += lines[i].len()+9; i += 1 }
-        if size+cost > budget && group != "" {
-            out.push(Piece { data:"$header$group",prefix:header.clone(),section:id })
-            group = ""
-            cost = overhead
-        }
-        if size+cost <= budget {
-            for j in start..i { group.push("${lines[j]}\n") }
-            cost += size
-            continue
-        }
-        let minus: u64 = 0
-        let plus: u64 = 0
-        let body = ""
-        for j in start+1..i {
-            let s = lines[j]
-            if s.len()+9+overhead > budget { return false }
-            let reserve = if j+1 < i && lines[j+1].starts_with("\\ No newline") { lines[j+1].len()+9 } else { 0 }
-            if cost+s.len()+9+reserve > budget {
-                if body == "" || (rows[j].auto && rows[j-1].auto) { return false }
-                out.push(fragment(header,body,old,new,minus,plus,id))
-                old += minus
-                new += plus
-                minus = 0
-                plus = 0
-                body = ""
-                cost = overhead
-            }
-            body.push("$s\n")
-            cost += s.len()+9
-            if s.starts_with("-") || s.starts_with(" ") { minus += 1 }
-            if s.starts_with("+") || s.starts_with(" ") { plus += 1 }
-        }
-        if body != "" { out.push(fragment(header,body,old,new,minus,plus,id)) }
-        cost = overhead
-    }
-    if group != "" { out.push(Piece { data:"$header$group",prefix:header.clone(),section:id }) }
-    true
-}
-
-priv fn partition(diff: str,budget: u64) -> Vec<Piece> {
-    let lines = diff.lines()
-    if diff.len()+lines.len()*8 <= budget { return [Piece { data:diff.clone() }] }
-    let out: Vec<Piece> = []
-    let begin: u64 = 0
-    let acc = ""
-    let cost: u64 = 0
-    let size: u64 = 0
-    for i in 0..=lines.len() {
-        if i == lines.len() || (i > 0 && lines[i].starts_with("diff --git ")) {
-            if cost+size > budget && acc != "" {
-                out.push(Piece { data:move acc })
-                acc = ""
-                cost = 0
-            }
-            if size > budget {
-                if !split_section(mut out,lines,begin,i,budget) { return [] }
-            } else {
-                for j in begin..i { acc.push("${lines[j]}\n") }
-                cost += size
-            }
-            begin = i
-            size = 0
-        }
-        if i < lines.len() { size += lines[i].len()+9 }
-    }
-    if acc != "" { out.push(Piece { data:move acc }) }
-    if !out.is_empty() && (!diff.ends_with("\n") || diff.contains("\r\n")) {
-        let last = out.len()-1
-        for index in 0..out.len() {
-            let data = out[index].data.clone()
-            if index == last && !diff.ends_with("\n") && data.ends_with("\n") { data = data[0..data.len()-1].clone() }
-            if diff.contains("\r\n") {
-                data = data.replace("\n","\r\n")
-                out[index].prefix = out[index].prefix.replace("\n","\r\n")
-            }
-            out[index].data = move data
-        }
-    }
-    out
-}
-
 pub fn abridge_with_model(model: str,root: str,diff: str) -> ResultData needs { Http, std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks } fails { ReviewError } {
     let p = provider(model)
     if p.url == "" { fail ReviewError { message:"missing provider configuration" } }
@@ -127,61 +14,99 @@ priv fn abridge(p: Provider,root: str,diff: str,interactive: bool) -> Answer nee
     if diff.len() > 4194304 { return Answer { reading:bad("input over 4 MiB") } }
     let problem = unsupported(diff)
     if problem != "" { return Answer { reading:bad(problem) } }
-    let parts = partition(diff,409600)
-    if parts.len() == 0 || parts.len() > 32 { return Answer { reading:bad("unable to split into 32 chunks, try a smaller range") } }
-    let workers: u64 = if parts.len() == 1 { 0 } else { std.num.min(parts.len(),CHUNK_WORKERS) }
+    let fits = single(diff,PIECE_LIMIT)
+    let cuts = if fits { Cuts { pieces:[Piece { data:diff.clone(),moves:moved_blocks(diff) }] } } else { split(diff,PIECE_LIMIT) }
+    if cuts.error != "" { return Answer { reading:bad(cuts.error) } }
+    let parts: Vec<Piece> = []
+    for piece in cuts.pieces { if !piece.prose { parts.push(piece.clone()) } }
+    if parts.is_empty() { return Answer { summary:"Only imports and unchanged context; nothing to read.",reading:whole(diff) } }
+    let workers: u64 = if cuts.pieces.len() == 1 { 0 } else { std.num.min(parts.len(),CHUNK_WORKERS) }
     let gate = std.sync.Mutex.new(Gate { limit:workers,max:workers,pooled:workers > 0 })
     defer { let _ = std.sync.Mutex.into_inner(move gate) }
-    let answers: Vec<Answer> = if workers == 0 { [ask(p,root,parts[0].data,interactive,gate)] } else {
-        std.tasks.for_n_bounded(parts.len(),workers,{ i => compete(p,root,parts[i].data,interactive,gate) })
+    let answers: Vec<Answer> = if workers == 0 { [ask(p,root,parts[0],interactive,gate)] } else {
+        std.tasks.for_n_bounded(parts.len(),workers,{ i => compete(p,root,parts[i],interactive,gate) })
     }
+    if fits { return answers[0].clone() }
     gate.with { mut g => g.pooled = false }
-    let out = Answer {}
-    let summaries: Vec<str> = []
-    let last: u64 = 0
-    let prior: u64 = 0
     for i in 0..parts.len() {
-        let part = parts[i]
         if answers[i].again {
-            out.input += answers[i].input
-            out.output += answers[i].output
-            answers[i] = ask(p,root,part.data,interactive,gate)
+            let input = answers[i].input
+            let output = answers[i].output
+            answers[i] = ask(p,root,parts[i],interactive,gate)
+            answers[i].input += input
+            answers[i].output += output
         }
-        let a = answers[i]
-        let r = a.reading
-        if r.error != "" { return a.clone() }
-        if !summaries.contains(a.summary) { summaries.push(a.summary.clone()) }
-        out.input += a.input
-        out.output += a.output
-        out.reading.raw += r.raw
-        out.reading.kept += r.kept
-        out.reading.folds += r.folds
-        if part.section == 0 || prior != part.section { out.reading.files += r.files }
-        prior = part.section
-        if r.text == "" { continue }
-        if part.section != 0 && last == part.section && r.text.starts_with(part.prefix) {
-            out.reading.text.push(r.text[part.prefix.len()..r.text.len()])
-        } else {
-            out.reading.text.push(r.text)
-            out.reading.visible += r.visible
+        if answers[i].reading.error != "" {
+            answers[i].reading.error = "chunk ${i+1}/${parts.len()}: ${answers[i].reading.error}"
+            return answers[i].clone()
         }
-        last = part.section
+    }
+    merge(diff,cuts.pieces,answers)
+}
+
+// What the diff holds before any of it is hidden. A cut leaves imports out, so
+// the pieces don't add up to it.
+priv fn whole(diff: str) -> Reading {
+    let r = Reading {}
+    let lines = diff.lines()
+    let rows = classify(lines)
+    for i in 0..lines.len() {
+        if rows[i].mark == "+" || rows[i].mark == "-" { r.raw += 1 }
+        if rows[i].mark == "" && lines[i].starts_with("diff --git ") { r.files += 1 }
+    }
+    r
+}
+
+// The rows of a reading diff after the file header that it repeats.
+priv fn without_header(text: str,prefix: str) -> str {
+    let names = prefix.lines()
+    let next: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let end = (text.find_from("\n",at) ?? text.len()-1)+1
+        let line = text[at..end].trim()
+        let k = next
+        while k < names.len() && names[k].trim() != line { k += 1 }
+        if k == names.len() { break }
+        next = k+1
+        at = end
+    }
+    text[at..text.len()].clone()
+}
+
+// One answer for each piece that isn't prose, in order.
+priv fn merge(diff: str,pieces: Vec<Piece>,answers: Vec<Answer>) -> Answer {
+    let out = Answer { reading:whole(diff) }
+    let summaries: Vec<str> = []
+    let surfaced: Set<u64> = Set.new()
+    let i: u64 = 0
+    for piece in pieces {
+        let text = ""
+        if piece.prose { text = piece.data.clone() } else {
+            let a = answers[i]
+            i += 1
+            let r = a.reading
+            let summary = a.summary.trim()
+            if summary != "" && !summaries.contains(summary) { summaries.push(move summary) }
+            out.input += a.input
+            out.output += a.output
+            out.reading.kept += r.kept
+            out.reading.folds += r.folds
+            if r.text.trim() == "" { continue }
+            text = r.text.clone()
+            // A piece may show a commit message but not its file. Then the next
+            // piece still needs the file header.
+            if piece.section == 0 { out.reading.visible += r.visible }
+            else if surfaced.contains(piece.section) { text = without_header(r.text,piece.prefix) }
+            else if r.visible > 0 {
+                let _ = surfaced.insert(piece.section)
+                out.reading.visible += r.visible
+            }
+        }
+        if text == "" { continue }
+        if out.reading.text != "" && !out.reading.text.ends_with("\n") { out.reading.text.push("\n") }
+        out.reading.text.push(text)
     }
     out.summary = std.text.join(summaries," ")
     out
-}
-
-test "oversized hunk coordinates and source" {
-    let s = "diff --git a/x b/x\n@@ -2,0 +3,100 @@\n"
-    for i in 0..100 { s.push("+value = $i\n") }
-    let parts = partition(s,300)
-    assert parts.len() > 1
-    let n: u64 = 0
-    for part in parts {
-        assert part.data.contains("@@ -2,0 +${n+3},")
-        for line in part.data.lines() {
-            if line.starts_with("+") { assert line == "+value = $n"; n += 1 }
-        }
-    }
-    assert n == 100
 }

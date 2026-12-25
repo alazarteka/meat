@@ -1,0 +1,77 @@
+namespace meat
+
+// The cuts that Go's splitter made for its own tests, so the two agree row by row.
+test "recorded cuts" {
+    provide { std.sys.Host } {
+        let corpus = std.sys.Fs.read_text("testdata/splits.jsonl")?
+        let failures: u64 = 0
+        for line in corpus.lines() {
+            let c = std.json.Cursor.new(line)
+            let cuts = split(c.field("diff")?.as_str()?,c.u64_or("budget",0)?)
+            let want = c.field("pieces")?
+            let expected = raw(want)
+            let got: Vec<str> = []
+            for p in cuts.pieces {
+                let pairs: Vec<str> = []
+                for m in p.moves { pairs.push("[${m.minus},${m.plus},${m.size}]") }
+                got.push("{\"data\":${quote(p.data)},\"section\":${p.section},\"prose\":${p.prose},\"moves\":[${std.text.join(pairs,",")}]}")
+            }
+            let actual = "[${std.text.join(got,",")}]"
+            if actual != expected || (cuts.error != "") != c.bool_or("refused",false)? {
+                std.sys.Stdio.eprintln("${field(c,"test")} ${c.u64_or("budget",0)?} ${cuts.error}\n  want $expected\n  got  $actual")
+                failures += 1
+            }
+        }
+        assert corpus.lines().len() > 40
+        assert failures == 0
+    }
+}
+
+// Context after the last change of a piece may go, as it does at the end of a hunk.
+priv fn rows_only(s: str) -> str {
+    let out = ""
+    for line in s.lines() { if !line.starts_with("@@") && !line.starts_with(" ") { out.push("$line\n") } }
+    out
+}
+
+// With nothing removed, reading the pieces and merging them must show what
+// reading the whole diff shows. Only the headers of hunks that were cut differ.
+priv fn merged(diff: str,budget: u64) -> Answer {
+    let cuts = split(diff,budget)
+    let answers: Vec<Answer> = []
+    for p in cuts.pieces {
+        if p.prose { continue }
+        let r = apply_with(p.data,Plan { remove:[],replace:[],fold:[] },p.moves)
+        assert unsupported(p.data) == "" && r.error == "" && single(p.data,budget)
+        answers.push(Answer { summary:"Same",reading:move r })
+    }
+    merge(diff,cuts.pieces,answers)
+}
+
+test "cutting and merging loses nothing" {
+    provide { std.sys.Host } {
+        for line in std.sys.Fs.read_text("testdata/splits.jsonl")?.lines() {
+            let c = std.json.Cursor.new(line)
+            let diff = c.field("diff")?.as_str()?
+            let m = merged(diff,c.u64_or("budget",0)?)
+            if c.bool_or("refused",false)? || m.summary == "" { continue }
+            let r = apply(diff,Plan { remove:[],replace:[],fold:[] })
+            assert rows_only(m.reading.text) == rows_only(r.text)
+            assert m.reading.text.ends_with("\n") == r.text.ends_with("\n")
+            assert m.reading.raw == r.raw && m.reading.files == r.files && m.reading.visible == r.visible
+            assert m.summary == "Same"
+        }
+    }
+}
+
+test "a file header survives when its first piece shows only the commit message" {
+    let diff = "commit 1\n\n    Why\n\ndiff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old value of one\n+new value of one\n@@ -9 +9 @@\n-old value of nine\n+new value of nine\n"
+    let cuts = split(diff,170)
+    assert cuts.pieces.len() == 2
+    let first = apply_with(cuts.pieces[0].data,Plan { remove:[Span { start_line:5,end_line:10 }],replace:[],fold:[] },[])
+    let second = apply_with(cuts.pieces[1].data,Plan { remove:[],replace:[],fold:[] },[])
+    assert first.error == "" && first.text.contains("Why") && first.visible == 0
+    let m = merge(diff,cuts.pieces,[Answer { reading:move first },Answer { reading:move second }])
+    assert m.reading.text.contains("Why\n\ndiff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -9 +9 @@\n")
+    assert m.reading.visible == 1
+}
