@@ -1,0 +1,81 @@
+namespace meat
+
+priv fn show_text(id: str,date: str,blobs: str,body: str) -> str {
+    let sha = std.text.repeat(id,40)
+    "commit $sha\nAuthor:     a <a@x>\nAuthorDate: $date\nCommit:     a <a@x>\nCommitDate: $date\n\n    $body\n\n${file_patch("f",blobs)}"
+}
+priv fn file_patch(name: str,blobs: str) -> str {
+    "diff --git a/$name b/$name\nindex $blobs 100644\n--- a/$name\n+++ b/$name\n@@ -1 +1 @@\n-old\n+new\n"
+}
+priv fn binary_patch(blobs: str) -> str {
+    "diff --git a/b.bin b/b.bin\nindex $blobs 100644\nBinary files a/b.bin and b/b.bin differ\n"
+}
+priv fn same_mask(a: str,b: str) -> bool {
+    let x = mask_volatile("",a)
+    let y = mask_volatile("",b)
+    x.text == y.text && x.lines.len() == y.lines.len()
+}
+
+test "rebased headers share a mask" {
+    let base = show_text("1","Mon","aaaaaaa..bbbbbbb","msg")
+    let other = show_text("2","Tue","ccccccc..ddddddd","msg")
+    assert same_mask(base,other)
+    assert same_mask(base,show_text("1","Mon","aaaaaaa0..bbbbbbb0","msg"))
+    assert same_mask(base,other.replace("\nAuthor: "," (HEAD -> main)\nAuthor: "))
+    assert same_mask(base.replace("\nAuthor: "," (from aaaaaaa)\nMerge: aaaaaaa bbbbbbb\nAuthor: "),other.replace("\nAuthor: "," (from ccccccc)\nMerge: ccccccc ddddddd\nAuthor: "))
+    assert same_mask(file_patch("f","aaaaaaa..bbbbbbb"),file_patch("f","ccccccc..ddddddd"))
+    let renamed = "diff --git a/f b/g\nold mode 100644\nnew mode 100755\nsimilarity index 90%\nrename from f\nrename to g\nindex aaaaaaa..bbbbbbb\n--- a/f\n+++ b/g\n"
+    assert same_mask(renamed,renamed.replace("aaaaaaa..bbbbbbb","ccccccc..ddddddd"))
+}
+
+test "content, messages, modes and binary ids are never masked" {
+    let base = show_text("1","Mon","aaaaaaa..bbbbbbb","msg")
+    assert !same_mask(base,base.replace("\nAuthor: ","\nMerge: aaaaaaa bbbbbbb\nAuthor: "))
+    assert !same_mask(base,base.replace(" 100644"," 100755"))
+    assert !same_mask(base,base.replace("Author:     a","Author:     b"))
+    assert !same_mask(base,show_text("1","Mon","aaaaaaa..bbbbbbb","msg2"))
+    assert !same_mask(show_text("1","Mon","a..b","commit ${std.text.repeat("1",40)}"),show_text("1","Mon","a..b","commit ${std.text.repeat("2",40)}"))
+    assert !same_mask(show_text("1","Mon","a..b","index abc..def"),show_text("1","Mon","a..b","index abc..fff"))
+    assert !same_mask("$base index abc..def\n","$base index abc..fff\n")
+    assert !same_mask("Subject: x\n\nindex abc..def\n--- \n","Subject: x\n\nindex abc..fff\n--- \n")
+    assert !same_mask("commit ${std.text.repeat("1",40)}\nwas bad\n","commit ${std.text.repeat("2",40)}\nwas bad\n")
+    assert !same_mask(binary_patch("aaaaaaa..bbbbbbb"),binary_patch("aaaaaaa..ccccccc"))
+    assert !same_mask("diff --git a/f b/f\nindex ~\n--- a/f\n","diff --git a/f b/f\nindex aaa..bbb\n--- a/f\n")
+}
+
+// The text a result made from `old` shows for `now`, or "miss".
+priv fn restored(old: str,now: str,text: str,summary: str) -> str {
+    let a = mask_volatile("",old)
+    let b = mask_volatile("",now)
+    assert a.text == b.text
+    let r = ResultData { summary:summary.clone(),smart_diff:text.clone(),input_tokens:0,output_tokens:0,elision:"" }
+    if restore_volatile(mut r,a.lines,b.lines) { r.smart_diff } else { "miss" }
+}
+
+test "cached results show current ids or miss" {
+    let ab = "aaaaaaa..bbbbbbb"
+    let cd = "ccccccc..ddddddd"
+    let ef = "eeeeeee..fffffff"
+    let f = file_patch("f",ab)
+    let g = file_patch("g",ab)
+    // Files sharing an index line are safe until upstream makes them diverge.
+    assert restored("$f$g","${file_patch("f",cd)}${file_patch("g",cd)}",g,"") == file_patch("g",cd)
+    assert restored("$f$g","${file_patch("f",cd)}${file_patch("g",ef)}",g,"") == "miss"
+    assert restored("$f$g","$f$g","$f$g","") == "$f$g"
+    // A swap is simultaneous.
+    let swapped = "${file_patch("f",cd)}$g"
+    assert restored("$f${file_patch("g",cd)}",swapped,"$f${file_patch("g",cd)}","") == swapped
+    // A binary file's kept line reads the same as a text file's blanked one.
+    assert restored("$f${binary_patch(ab)}","${file_patch("f",cd)}${binary_patch(ab)}",binary_patch(ab),"") == "miss"
+    // Source rows quoting an index line stay as they are.
+    let quoted = "+index $ab 100644\n"
+    assert restored("$f$quoted","${file_patch("f",cd)}$quoted","$f$quoted","") == "${file_patch("f",cd)}$quoted"
+    // Chunking a diff with CRLF content adds "\r" to header rows.
+    assert restored(f,file_patch("f",cd),f.replace("\n","\r\n"),"") == file_patch("f",cd).replace("\n","\r\n")
+    let old = show_text("1","Mon",ab,"m")
+    assert restored(old,show_text("2","Mon",ab,"m"),old,"Reverts 11111111") == "miss"
+    assert restored(old,show_text("2","Mon",ab,"m"),old,"Handles 1111 é cases") == show_text("2","Mon",ab,"m")
+    assert restored(old,old,old,"Reverts 11111111") == old
+    let r = ResultData { summary:"",smart_diff:"",input_tokens:0,output_tokens:0,elision:"" }
+    assert !restore_volatile(mut r,[],["index $ab"])
+}
