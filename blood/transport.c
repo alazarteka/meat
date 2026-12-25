@@ -1,4 +1,4 @@
-// Linux bridge to the system libcurl. Resolve on first network use so
+// Bridge to the system libcurl. Resolve on first network use so
 // offline replays and cache hits don't load libcurl and its TLS libraries.
 #define _GNU_SOURCE
 #include <curl/curl.h>
@@ -21,8 +21,15 @@ static void (*free_list)(struct curl_slist *);
 static const char *(*describe)(CURLcode);
 static int ready;
 
+// macOS keeps its libraries in a cache, so this path loads without being a file.
+#ifdef __APPLE__
+#define LIBCURL "/usr/lib/libcurl.4.dylib"
+#else
+#define LIBCURL "libcurl.so.4"
+#endif
+
 static void load_curl(void) {
-    void *lib = dlopen("libcurl.so.4", RTLD_NOW | RTLD_LOCAL);
+    void *lib = dlopen(LIBCURL, RTLD_NOW | RTLD_LOCAL);
     if (!lib) return;
     CURLcode (*init)(long) = dlsym(lib, "curl_global_init");
     make_easy = dlsym(lib, "curl_easy_init");

@@ -1,0 +1,30 @@
+name: Blood
+
+on:
+  push:
+    branches: [dev]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BLOOD_VERSION: 0.0.22
+      INSTALLER: cf949ce6fb4d43d1edada73b7c849e6a2289c496
+      INSTALLER_SHA256: efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the libcurl headers
+        run: sudo apt-get update -q && sudo apt-get install -qy libcurl4-openssl-dev
+      - name: Install Blood
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/$INSTALLER/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          echo "$INSTALLER_SHA256  $RUNNER_TEMP/install.sh" | shasum -a 256 -c -
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: make test
+        working-directory: blood
