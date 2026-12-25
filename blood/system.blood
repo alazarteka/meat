@@ -63,7 +63,7 @@ priv fn gateway(anth: bool) -> str needs { std.sys.Process,std.sys.Fs } {
     ""
 }
 
-priv struct Provider { url: str, anth: bool, key: str, model: str }
+priv struct Provider { url: str, anth: bool, key: str, auth: str, model: str }
 
 priv fn provider(model: str) -> Provider needs { std.sys.Env,std.sys.Process,std.sys.Fs } {
     let anth = model.starts_with("claude-") || model.starts_with("anthropic/claude-")
@@ -77,7 +77,9 @@ priv fn provider(model: str) -> Provider needs { std.sys.Env,std.sys.Process,std
         if !base.ends_with("/v1") { base.push("/v1") }
         base.push(if anth { "/messages" } else { "/responses" })
     }
-    Provider { url: move base, anth: anth, key: move key, model: model.replace("anthropic/","") }
+    let secret = env(key)
+    let auth = if secret == "" { "" } else if anth { "x-api-key: $secret" } else { "Authorization: Bearer $secret" }
+    Provider { url: move base, anth: anth, key: move key, auth: move auth, model: model.replace("anthropic/","") }
 }
 
 
