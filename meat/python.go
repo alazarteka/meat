@@ -11,6 +11,7 @@ package meat
 import (
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 func changesPythonBoundaryTokens(old, new string) bool {
@@ -28,7 +29,7 @@ func validateHiddenPythonOwners(lines []sourceLine, layout diffLayout, state pla
 		if !state.hidden[i] || !layout.python[i] || !isHunkSource(layout.kinds[i]) || len(line.text) < 2 || line.text[0] == '-' {
 			continue
 		}
-		if pythonTripleStateBeforeLine(lines, layout, i) != pythonTripleNone {
+		if layout.newTriple[i] != pythonTripleNone {
 			continue
 		}
 		body := line.text[1:]
@@ -82,7 +83,7 @@ func validateHiddenPythonBoundaries(lines []sourceLine, layout diffLayout, state
 				i++
 			}
 			for _, side := range []byte{'-', '+'} {
-				if !hiddenPythonRegionBalanced(lines, layout, hunk+1, start, i, side) {
+				if !hiddenPythonRegionBalanced(lines, layout, start, i, side) {
 					sideName := "old"
 					if side == '+' {
 						sideName = "new"
@@ -98,12 +99,10 @@ func validateHiddenPythonBoundaries(lines []sourceLine, layout diffLayout, state
 	return nil
 }
 
-func hiddenPythonRegionBalanced(lines []sourceLine, layout diffLayout, hunkStart, start, end int, side byte) bool {
-	var beforeTriple pythonTripleState
-	for i := hunkStart; i < start; i++ {
-		if pythonLineOnSide(lines, layout, i, side) {
-			scanPythonTripleLine(lines[i].text[1:], &beforeTriple)
-		}
+func hiddenPythonRegionBalanced(lines []sourceLine, layout diffLayout, start, end int, side byte) bool {
+	beforeTriple := layout.newTriple[start]
+	if side == '-' {
+		beforeTriple = layout.oldTriple[start]
 	}
 	enteredTriple := beforeTriple != pythonTripleNone
 	actualTriple := beforeTriple
@@ -192,8 +191,69 @@ func pythonNewSideStates(lines []sourceLine, layout diffLayout) (insideTriple []
 	return insideTriple, depthBefore
 }
 
+// referenceIndex finds the first retained row of one file that mentions a name
+// without rescanning the file for every hidden definition.
+type referenceIndex struct {
+	fileID int
+	rows   map[string][]int // identifier -> retained rows using it, in order
+	first  map[referenceQuery]int
+}
+
+type referenceQuery struct {
+	name  string
+	added bool
+}
+
+// newReferenceIndex indexes the file containing line at. A file's lines are
+// contiguous, because file IDs only grow.
+func newReferenceIndex(lines []sourceLine, layout diffLayout, state planState, insideTriple []bool, at int) *referenceIndex {
+	x := &referenceIndex{
+		fileID: layout.fileID[at],
+		rows:   make(map[string][]int),
+		first:  make(map[referenceQuery]int),
+	}
+	start := at
+	for start > 0 && layout.fileID[start-1] == x.fileID {
+		start--
+	}
+	for i := start; i < len(lines) && layout.fileID[i] == x.fileID; i++ {
+		if state.hidden[i] || !isHunkSource(layout.kinds[i]) || len(lines[i].text) < 2 || insideTriple[i] {
+			continue
+		}
+		words := strings.FieldsFunc(pythonCodeWithoutStrings(lines[i].text[1:]), func(r rune) bool {
+			return r >= utf8.RuneSelf || !isIdentifierContinue(byte(r))
+		})
+		for _, word := range words {
+			if rows := x.rows[word]; len(rows) == 0 || rows[len(rows)-1] != i {
+				x.rows[word] = append(rows, i)
+			}
+		}
+	}
+	return x
+}
+
+// firstReference returns the earliest retained row that references name, or -1.
+// A removed row does not reference an added definition.
+func (x *referenceIndex) firstReference(lines []sourceLine, name string, added bool) int {
+	query := referenceQuery{name, added}
+	if row, ok := x.first[query]; ok {
+		return row
+	}
+	x.first[query] = -1
+	// A row using a dotted name uses its last segment as a whole identifier.
+	for _, row := range x.rows[name[strings.LastIndexByte(name, '.')+1:]] {
+		text := lines[row].text
+		if (!added || text[0] != '-') && containsIdentifier(pythonCodeWithoutStrings(text[1:]), name) {
+			x.first[query] = row
+			break
+		}
+	}
+	return x.first[query]
+}
+
 func validateHiddenReferences(lines []sourceLine, layout diffLayout, state planState) error {
 	insideTriple, depthBefore := pythonNewSideStates(lines, layout)
+	var index *referenceIndex
 	var problems []error
 	for i, line := range lines {
 		if !state.hidden[i] || !layout.python[i] || !isHunkSource(layout.kinds[i]) || len(line.text) < 2 || line.text[0] == '-' {
@@ -206,27 +266,15 @@ func validateHiddenReferences(lines []sourceLine, layout diffLayout, state planS
 		if !ok {
 			continue
 		}
-		fileID := layout.fileID[i]
-		for j := 0; j < len(lines); j++ {
-			if layout.fileID[j] != fileID || state.hidden[j] || !isHunkSource(layout.kinds[j]) || len(lines[j].text) < 2 {
-				continue
-			}
-			if line.text[0] == '+' && lines[j].text[0] == '-' {
-				continue
-			}
-			if insideTriple[j] {
-				continue
-			}
-			body := pythonCodeWithoutStrings(lines[j].text[1:])
-			if !containsIdentifier(body, name) {
-				continue
-			}
+		if index == nil || index.fileID != layout.fileID[i] {
+			index = newReferenceIndex(lines, layout, state, insideTriple, i)
+		}
+		if j := index.firstReference(lines, name, line.text[0] == '+'); j >= 0 {
 			if foldIndex := state.folded[i]; foldIndex >= 0 {
 				problems = append(problems, fmt.Errorf("fold[%d]: hides definition %q on line %d while retained line %d still references it; keep the definition and fold only its interior", foldIndex, name, i+1, j+1))
 			} else {
 				problems = append(problems, fmt.Errorf("remove: hides definition %q on line %d while retained line %d still references it; keep the definition and compress only its interior", name, i+1, j+1))
 			}
-			break
 		}
 	}
 	if len(problems) > 0 {
@@ -241,7 +289,7 @@ func validatePythonSuiteSkeleton(lines []sourceLine, layout diffLayout, state pl
 		if !layout.python[i] || state.hidden[i] || !isHunkSource(layout.kinds[i]) || len(line.text) < 2 || line.text[0] == '-' {
 			continue
 		}
-		if pythonTripleStateBeforeLine(lines, layout, i) != pythonTripleNone {
+		if layout.newTriple[i] != pythonTripleNone {
 			continue
 		}
 		body := line.text[1:]
@@ -275,7 +323,7 @@ func validatePythonSuiteSkeleton(lines []sourceLine, layout diffLayout, state pl
 }
 
 func pythonSuiteHeaderEnd(lines []sourceLine, layout diffLayout, state *planState, start int) (int, bool) {
-	_, hunkEnd := containingHunk(layout, start)
+	hunkEnd := layout.hunkEnd[start]
 	depth := 0
 	for i := start; i < hunkEnd; i++ {
 		if state != nil {
@@ -306,7 +354,7 @@ func pythonSuiteHeaderEnd(lines []sourceLine, layout diffLayout, state *planStat
 }
 
 func hasPythonBodyAfter(lines []sourceLine, layout diffLayout, state *planState, ownerLine, indent int) bool {
-	_, hunkEnd := containingHunk(layout, ownerLine)
+	hunkEnd := layout.hunkEnd[ownerLine]
 	for i := ownerLine + 1; i < hunkEnd; i++ {
 		if state != nil {
 			if foldIndex := state.foldAt[i]; foldIndex >= 0 {
@@ -333,7 +381,7 @@ func hasPythonBodyAfter(lines []sourceLine, layout diffLayout, state *planState,
 }
 
 func hasPythonDefinitionAfter(lines []sourceLine, layout diffLayout, state *planState, decoratorLine, indent int) bool {
-	_, hunkEnd := containingHunk(layout, decoratorLine)
+	hunkEnd := layout.hunkEnd[decoratorLine]
 	depth := pythonDelimiterDepth(lines[decoratorLine].text[1:])
 	for i := decoratorLine + 1; i < hunkEnd; i++ {
 		if state != nil {
@@ -787,18 +835,6 @@ func hasPythonKeyword(text, keyword string) bool {
 func isPythonSuiteOwner(trimmed string) bool {
 	trimmed = trimPythonCode(trimmed)
 	return isPythonSuiteHeaderStart(trimmed) && strings.HasSuffix(trimmed, ":")
-}
-
-func pythonTripleStateBeforeLine(lines []sourceLine, layout diffLayout, line int) pythonTripleState {
-	hunkStart, _ := containingHunk(layout, line)
-	var state pythonTripleState
-	for i := hunkStart; i < line; i++ {
-		if !isHunkSource(layout.kinds[i]) || len(lines[i].text) < 2 || lines[i].text[0] == '-' {
-			continue
-		}
-		scanPythonTripleLine(lines[i].text[1:], &state)
-	}
-	return state
 }
 
 func simpleAssignedReference(body string) (string, bool) {

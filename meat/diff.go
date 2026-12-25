@@ -57,7 +57,14 @@ type diffLayout struct {
 	language    []sourceLanguage
 	fileID      []int
 	hunkID      []int
-	problems    []error
+	// hunkEnd is the exclusive end of the hunk body around each line. oldTriple
+	// and newTriple are the Python triple-quote states each diff side is in just
+	// before each line, reset at every hunk header. Validators ask for them once
+	// per row, so answering by rescanning the hunk is quadratic in its length.
+	hunkEnd   []int
+	oldTriple []pythonTripleState
+	newTriple []pythonTripleState
+	problems  []error
 }
 
 // splitSourceLines splits text into physical lines while retaining each line's
@@ -136,23 +143,34 @@ func numberedDiff(diff string) string {
 	return b.String()
 }
 
-func containingHunk(layout diffLayout, line int) (start, end int) {
-	start = line
-	for start > 0 && layout.kinds[start] != diffLineHunkHeader {
-		start--
-	}
-	if layout.kinds[start] == diffLineHunkHeader {
-		start++
-	}
-	end = line + 1
-	for end < len(layout.kinds) {
-		kind := layout.kinds[end]
-		if kind == diffLineHunkHeader || kind == diffLineHeader || kind == diffLineOldFile || kind == diffLineMailSignature {
-			break
+// indexHunks fills the per-line hunk bounds and Python triple-quote states.
+func (layout *diffLayout) indexHunks(lines []sourceLine) {
+	layout.hunkEnd = make([]int, len(lines))
+	layout.oldTriple = make([]pythonTripleState, len(lines))
+	layout.newTriple = make([]pythonTripleState, len(lines))
+	var before [2]pythonTripleState // old side, new side
+	for i, line := range lines {
+		if layout.kinds[i] == diffLineHunkHeader {
+			before = [2]pythonTripleState{}
 		}
-		end++
+		layout.oldTriple[i], layout.newTriple[i] = before[0], before[1]
+		if !layout.python[i] {
+			continue
+		}
+		for side, marker := range []byte{'-', '+'} {
+			if pythonLineOnSide(lines, *layout, i, marker) {
+				scanPythonTripleLine(line.text[1:], &before[side])
+			}
+		}
 	}
-	return start, end
+	end := len(lines)
+	for i := len(lines) - 1; i >= 0; i-- {
+		layout.hunkEnd[i] = end
+		switch layout.kinds[i] {
+		case diffLineHunkHeader, diffLineHeader, diffLineOldFile, diffLineMailSignature:
+			end = i
+		}
+	}
 }
 
 func isHunkSource(kind diffLineKind) bool {
@@ -348,6 +366,7 @@ func analyzeDiff(lines []sourceLine) diffLayout {
 	if inHunk && countsKnown && (oldRemain != 0 || newRemain != 0) {
 		reportHunkProblem(len(lines) - 1)
 	}
+	layout.indexHunks(lines)
 	return layout
 }
 

@@ -14,7 +14,7 @@ func addMandatoryPythonSuitePlaceholders(lines []sourceLine, layout diffLayout, 
 		if !layout.python[owner] || state.hidden[owner] || !isHunkSource(layout.kinds[owner]) || len(line.text) < 2 || line.text[0] == '-' {
 			continue
 		}
-		if pythonTripleStateBeforeLine(lines, layout, owner) != pythonTripleNone {
+		if layout.newTriple[owner] != pythonTripleNone {
 			continue
 		}
 		body := line.text[1:]
@@ -30,8 +30,7 @@ func addMandatoryPythonSuitePlaceholders(lines []sourceLine, layout diffLayout, 
 		if !hasPythonBodyAfter(lines, layout, nil, headerEnd, ownerIndent) || hasPythonBodyAfter(lines, layout, state, headerEnd, ownerIndent) {
 			continue
 		}
-		_, hunkEnd := containingHunk(layout, owner)
-		for i := headerEnd + 1; i < hunkEnd; i++ {
+		for i := headerEnd + 1; i < layout.hunkEnd[owner]; i++ {
 			if !mandatory[i] || !state.hidden[i] || !isHunkSource(layout.kinds[i]) || len(lines[i].text) < 2 || lines[i].text[0] == '-' {
 				continue
 			}
@@ -482,10 +481,13 @@ func classifySideImports(lines []importSideLine, language sourceLanguage, contin
 		}
 	}
 	embedded := embeddedSourceLines(lines, language)
+	limit := -1 // last row of the embedded literal around i, found once per literal
 	for i := 0; i < len(lines); {
 		scanLines := lines
 		if embedded[i] {
-			limit := embeddedSourceEnd(embedded, i)
+			if i > limit {
+				limit = embeddedSourceEnd(embedded, i)
+			}
 			if limit <= i {
 				i++
 				continue

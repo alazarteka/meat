@@ -327,7 +327,7 @@ func compileEditPlanMoves(raw string, in editPlan, provided []detectedMove, dete
 			continue
 		}
 		body := lines[r.Line-1].text[1:]
-		if layout.python[r.Line-1] && pythonTripleStateBeforeLine(lines, layout, r.Line-1) == pythonTripleNone {
+		if layout.python[r.Line-1] && layout.newTriple[r.Line-1] == pythonTripleNone {
 			code := trimPythonCode(body)
 			if strings.HasPrefix(code, "@") || isPythonSuiteHeaderStart(code) {
 				problems = append(problems, fmt.Errorf("replace[%d]: line %d is a Python decorator or suite header; keep structural anchors intact", i, r.Line))
@@ -442,7 +442,7 @@ func prepareFold(lines []sourceLine, layout diffLayout, in lineFold, planIndex i
 		}
 		body := lines[index].text[1:]
 		trimmedBody := strings.TrimSpace(body)
-		pythonCodeLine := layout.python[index] && pythonTripleStateBeforeLine(lines, layout, index) == pythonTripleNone
+		pythonCodeLine := layout.python[index] && layout.newTriple[index] == pythonTripleNone
 		if pythonCodeLine && lineMarker != '-' && (strings.HasPrefix(trimmedBody, "@") || isPythonSuiteHeaderStart(trimmedBody)) {
 			return plannedFold{}, fmt.Errorf("fold[%d]: line %d is a Python decorator or suite owner; keep the anchor and fold only its indented interior", planIndex, n)
 		}
