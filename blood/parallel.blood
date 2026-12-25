@@ -90,10 +90,10 @@ priv fn call(p: Provider,body: str,mut deadline: u64,gate: std.sync.Mutex<Gate>,
 }
 
 // Runs a chunk beside its siblings. A failure that company can't explain stops them.
-priv fn compete(p: Provider,root: str,piece: Piece,interactive: bool,gate: std.sync.Mutex<Gate>) -> Answer needs { Http,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio } {
+priv fn compete(p: Provider,root: str,piece: Piece,progress: Progress,gate: std.sync.Mutex<Gate>) -> Answer needs { Http,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio } {
     if gate.with({ g => g.drain }) { return Answer { again:true } }
     let start = std.sys.Clock.now()
-    let a = ask(p,root,piece,interactive,gate)
+    let a = ask(p,root,piece,progress,gate)
     if a.reading.error != "" {
         a.halted = stopped(gate)
         a.again = gate.with { mut g =>

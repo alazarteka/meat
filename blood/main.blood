@@ -17,37 +17,76 @@ priv fn manifest(r: Reading) -> str {
     s
 }
 
+// The colors git would use, empty when it wouldn't use any.
+priv struct Palette { commit: str = "", meta: str = "", frag: str = "", old: str = "", new: str = "" }
+
+priv fn palette() -> Palette needs { std.sys.Process } {
+    if git(["config","--get-colorbool","color.diff","true"]).trim() != "true" { return Palette {} }
+    Palette {
+        commit:git(["config","--get-color","color.diff.commit","yellow"]),meta:git(["config","--get-color","color.diff.meta","bold"])
+        frag:git(["config","--get-color","color.diff.frag","cyan"]),old:git(["config","--get-color","color.diff.old","red"])
+        new:git(["config","--get-color","color.diff.new","green"])
+    }
+}
+
+priv fn paint(line: str,color: str) -> str { if color == "" { line.clone() } else { "$color$line\u{1b}[m" } }
+
+priv fn paint_row(line: str,p: Palette) -> str {
+    for start in ["+++","---","diff ","index ","old mode ","new mode ","new file mode ","deleted file mode ","similarity index ","dissimilarity index ","rename from ","rename to ","copy from ","copy to "] {
+        if line.starts_with(start) { return paint(line,p.meta) }
+    }
+    if line.starts_with("@@") { return paint(line,p.frag) }
+    if line.starts_with("+") { return paint(line,p.new) }
+    if line.starts_with("-") { return paint(line,p.old) }
+    line.clone()
+}
+
+priv fn page_of(r: ResultData,p: Palette) -> str {
+    let out = ""
+    if r.summary != "" { out.push("${paint("# ${r.summary}",p.commit)}\n") }
+    if r.elision != "" { out.push("# ${r.elision}\n") }
+    if out != "" { out.push("\n") }
+    let end = r.smart_diff.len()
+    while end > 0 && r.smart_diff.byte(end-1) == 10 { end -= 1 }
+    if r.smart_diff.trim() == "" { out.push("(no meaningful change to read)\n"); return out }
+    for line in r.smart_diff[0..end].clone().split("\n") { out.push(paint_row(line,p)); out.push("\n") }
+    out
+}
+
+test "plain and colored pages" {
+    let r = ResultData { summary:"Did it",smart_diff:"@@ -1 +1 @@\n-old\n+new\n",input_tokens:1,output_tokens:1,elision:"kept 2/9 changed lines" }
+    assert page_of(r,Palette {}) == "# Did it\n# kept 2/9 changed lines\n\n@@ -1 +1 @@\n-old\n+new\n"
+    let p = Palette { commit:"C",meta:"M",frag:"F",old:"O",new:"N" }
+    assert page_of(r,p).starts_with("C# Did it\u{1b}[m\n# kept")
+    for line in ["diff --git a/x b/x","index abc..def 100644","--- a/x","+++ b/x","new file mode 100644","deleted file mode 100644","old mode 100644","new mode 100755","rename from a","rename to b","copy from a","copy to b","similarity index 90%","dissimilarity index 40%"] { assert paint_row(line,p) == "M$line\u{1b}[m" }
+    assert paint_row("@@ -1 +1 @@",p).starts_with("F") && paint_row("+a",p).starts_with("N") && paint_row("-a",p).starts_with("O") && paint_row(" a",p) == " a"
+    r.smart_diff = "\n"
+    assert page_of(r,p).ends_with("(no meaningful change to read)\n")
+}
+
 priv fn render(r: ResultData,json: bool) needs { std.sys.Stdio,std.sys.Process,std.sys.Fs } {
-    if json { std.sys.Stdio.write_out("${std.json.encode(r)}\n") ?? (); return }
-    let tty = std.sys.Stdio.is_tty(1)
-    let body = "# ${r.summary}\n"
-    if r.elision != "" { body.push("# ${r.elision}\n") }
-    body.push("\n")
-    if tty && git(["config","--get-colorbool","color.diff","true"]).trim() == "true" {
-        let colors: Vec<str> = []
-        for pair in ["meta bold","frag cyan","old red","new green"] {
-            let parts = pair.split(" ")
-            colors.push(git(["config","--get-color","color.diff.${parts[0]}",parts[1].clone()]))
-        }
-        for line in r.smart_diff.lines() {
-            let k: u64 = if line.starts_with("diff ") || line.starts_with("index ") || line.starts_with("--- ") || line.starts_with("+++ ") { 0 }
-                else if line.starts_with("@@") { 1 } else if line.starts_with("-") { 2 } else if line.starts_with("+") { 3 } else { 4 }
-            if k == 4 { body.push("$line\n") } else { body.push("${colors[k]}$line\u{1b}[m\n") }
-        }
-    } else { body.push(r.smart_diff) }
-    if tty {
-        let pager = git(["var","GIT_PAGER"]).trim()
-        if pager != "" && pager != "cat" {
-            let tmp = execute("mktemp",["/tmp/meat.XXXXXXXXXX"],5000000000).trim()
-            if tmp != "" {
-                defer { std.sys.Fs.remove(tmp) ?? () }
-                if (try std.sys.write_text(tmp,body)).is_ok() {
-                    let cmd = std.sys.command("sh")
-                    cmd.args = ["-c","export LESS=FRX; $pager < \"$$1\"","meat",tmp.clone()]
-                    cmd.stdout = .Inherit
-                    let status: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-                    if status.is_some() { return }
-                }
+    if json {
+        let text = std.json.encode(r)
+        // It is the last field, and one with nothing to say is left out.
+        let empty = ",\"elision\":\"\"}"
+        if r.elision == "" && text.ends_with(empty) { text = "${text[0..text.len()-empty.len()]}}" }
+        std.sys.Stdio.write_out("$text\n") ?? ()
+        return
+    }
+    if !std.sys.Stdio.is_tty(1) { std.sys.Stdio.write_out(page_of(r,Palette {})) ?? (); return }
+    let body = page_of(r,palette())
+    let pager = git(["var","GIT_PAGER"]).trim()
+    if pager != "" && pager != "cat" {
+        let tmp = execute("mktemp",["/tmp/meat.XXXXXXXXXX"],5000000000).trim()
+        if tmp != "" {
+            defer { std.sys.Fs.remove(tmp) ?? () }
+            if (try std.sys.write_text(tmp,body)).is_ok() {
+                let cmd = std.sys.command("sh")
+                cmd.args = ["-c","export LESS=\"$${LESS-FRX}\"; exec < \"$$1\"; $pager","meat",tmp.clone()]
+                cmd.stdout = .Inherit
+                cmd.stderr = .Inherit
+                let status: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+                if status.is_some() { return }
             }
         }
     }
@@ -59,90 +98,191 @@ priv fn fail_cli(msg: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-priv fn source(rev: str) -> str needs { std.sys.Stdio,std.sys.Process } {
-    if rev == "-w" { return git(["diff"]) }
-    if rev == "-staged" { return git(["diff","--staged"]) }
-    if rev.contains("..") { return git(["diff",rev.clone()]) }
-    if rev == "" && !std.sys.Stdio.is_tty(0) {
+// A command line that can't be understood, as opposed to a review that failed.
+priv fn misused(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("meat: $msg\n\n${usage()}")
+    2
+}
+
+priv struct Input { diff: str = "", name: str, error: str = "" }
+
+priv fn from_git(name: str,args: Vec<str>) -> Input needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args = args.clone()
+    cmd.timeout_ns = 30000000000
+    let out = std.sys.Process.run_status(cmd) ?? return Input { name:name.clone(),error:"cannot run git" }
+    if out.timed_out { return Input { name:name.clone(),error:"git ${std.text.join(args," ")} took over 30 seconds" } }
+    if out.status is .Code(0) { return Input { diff:out.stdout.clone(),name:name.clone() } }
+    Input { name:name.clone(),error:"git ${std.text.join(args," ")}: ${out.stderr.trim()}" }
+}
+
+// Anything but a terminal or /dev/null, which are character devices.
+priv fn piped() -> bool needs { std.sys.Fs } {
+    let .Some(stat) = std.sys.Stdio.stdin_stat() else { return false }
+    stat.mode & 0o170000 != 0o020000
+}
+
+priv fn source(rev: str) -> Input needs { std.sys.Stdio,std.sys.Fs,std.sys.Process } {
+    if rev == "-w" || rev == "-staged" {
+        let input = if rev == "-w" { from_git("worktree; no unstaged changes?",["diff"]) } else { from_git("staged; nothing staged?",["diff","--staged"]) }
+        if input.error != "" { input.error = "reading ${if rev == "-w" { "working-tree" } else { "staged" }} changes: ${input.error}" }
+        return input
+    }
+    if rev == "" && piped() {
         let bytes = std.bytes.Bytes.new()
         while (std.sys.Stdio.read_in(mut bytes) ?? 0) > 0 {
-            if bytes.len() > 4194304 { return "" }
+            if bytes.len() > 4194304 { return Input { name:"stdin",error:too_large() } }
         }
-        return bytes.to_str() ?? ""
+        return Input { diff:std.bytes.Bytes.into_str_lossy(move bytes),name:"stdin" }
     }
-    git(["show","--format=fuller","-m","--first-parent",if rev == "" { "HEAD" } else { rev.clone() }])
+    // A range is one diff between two commits. git show would print each commit.
+    let input = if rev.contains("..") { from_git(rev,["diff",rev.clone()]) } else {
+        from_git(if rev == "" { "HEAD" } else { rev },["show","--format=fuller","-m","--first-parent",if rev == "" { "HEAD" } else { rev.clone() }])
+    }
+    if input.error != "" { input.error = if rev == "" { "reading HEAD (are you in a git repo?): ${input.error}" } else { "reading \"$rev\": ${input.error}" } }
+    input
+}
+
+priv fn too_large() -> str { "diff is over the 4 MiB limit, try a narrower range (a single commit, or one file with `git diff -- <path> | meat`)" }
+
+priv struct Options {
+    model: str = "", rev: str = "", plan: str = "", json: bool = false, fresh: bool = false,
+    staged: bool = false, worktree: bool = false, help: bool = false, error: str = "", misuse: bool = false
+}
+
+priv fn parse_args(args: Vec<str>) -> Options {
+    let o = Options {}
+    let revs: Vec<str> = []
+    let i: u64 = 0
+    let flags = true
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--" && flags { flags = false; continue }
+        if !flags || !arg.starts_with("-") || arg == "-" { revs.push(arg.clone()); continue }
+        let name = arg[if arg.starts_with("--") { 2 } else { 1 }..arg.len()].clone()
+        let given = ""
+        let has = false
+        if (try name.find("=")) is .Ok(at) {
+            given = name[at+1..name.len()].clone()
+            has = true
+            name = name[0..at].clone()
+        }
+        if name == "h" || name == "help" { o.help = true; return o }
+        if name == "model" || name == "plan" {
+            let value = given.clone()
+            if !has {
+                if i == args.len() { return Options { error:"flag needs an argument: -$name",misuse:true } }
+                value = args[i].clone()
+                i += 1
+            }
+            if name == "model" { o.model = value.clone() } else { o.plan = value.clone() }
+            continue
+        }
+        if name != "json" && name != "no-cache" && name != "staged" && name != "w" { return Options { error:"flag provided but not defined: -$name",misuse:true } }
+        let value = if has { given.clone() } else { "true" }
+        if value != "true" && value != "false" && value != "1" && value != "0" { return Options { error:"invalid boolean value \"$value\" for -$name",misuse:true } }
+        let on = value == "true" || value == "1"
+        if name == "json" { o.json = on }
+        if name == "no-cache" { o.fresh = on }
+        if name == "staged" { o.staged = on }
+        if name == "w" { o.worktree = on }
+    }
+    if o.staged && o.worktree { o.error = "-staged and -w are mutually exclusive" }
+    else if (o.staged || o.worktree) && !revs.is_empty() { o.error = "-staged/-w cannot be combined with a revision argument" }
+    else if revs.len() > 1 { o.error = "too many arguments: want at most one revision, got ${revs.len()}" }
+    o.rev = if o.staged { "-staged" } else if o.worktree { "-w" } else if revs.is_empty() { "" } else { revs[0].clone() }
+    // It would reach git as an option.
+    if !revs.is_empty() && revs[0].starts_with("-") && o.error == "" { o.error = "bad revision \"${revs[0]}\"" }
+    o
+}
+
+test "command lines" {
+    let o = parse_args(["--json","-model=m","-no-cache=false","HEAD~1"])
+    assert o.error == "" && o.json && o.model == "m" && !o.fresh && o.rev == "HEAD~1"
+    o = parse_args(["-model","m","-w"])
+    assert o.error == "" && o.model == "m" && o.rev == "-w"
+    assert parse_args(["--staged"]).rev == "-staged" && parse_args(["-help"]).help
+    assert parse_args(["-staged","-w"]).error.contains("mutually exclusive")
+    assert parse_args(["-staged","HEAD"]).error.contains("cannot be combined") && parse_args(["HEAD","-w"]).error.contains("cannot be combined")
+    assert parse_args(["a","b"]).error.contains("too many arguments") && !parse_args(["a","b"]).misuse
+    assert parse_args(["--","--output=x"]).error.contains("bad revision")
+    for args in ["-nope","-model","-json=maybe"] { assert parse_args([args.clone()]).misuse }
+}
+
+// Progress takes one line that each message overwrites, and only on a terminal.
+priv struct Progress { on: bool = false, label: str = "" }
+
+priv fn tell(p: Progress,message: str) needs { std.sys.Stdio } {
+    if p.on { std.sys.Stdio.write_err_bytes("\r\u{1b}[K${if message == "" { "" } else { "meat: ${p.label}$message" }}") ?? () }
+}
+
+priv fn seconds(ns: u64) -> str {
+    let tenths = (ns+50000000)/100000000
+    let s = if tenths%10 == 0 { "${tenths/10}s" } else { "${tenths/10%60}.${tenths%10}s" }
+    if tenths < 600 { s } else if tenths%10 == 0 { "${tenths/600}m${tenths/10%60}s" } else { "${tenths/600}m$s" }
+}
+
+test "elapsed time" {
+    assert seconds(9340000000) == "9.3s" && seconds(9960000000) == "10s" && seconds(75200000000) == "1m15.2s" && seconds(60000000000) == "1m0s"
 }
 
 priv fn run_cli() -> u8 needs { Http, std.sys.Stdio,std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock,std.tasks.Tasks } {
-    let args = std.os.args()
-    let model = env("MEAT_MODEL")
-    let rev = ""
-    let plan_path = ""
-    let json = false
-    let fresh = false
-    let i: u64 = 0
-    while i < args.len() {
-        let a = args[i]
-        i += 1
-        if a == "--help" || a == "-h" || a == "-help" {
-            std.sys.Stdio.write_out("meat [-model MODEL] [-no-cache] [-json] [-staged | -w | REV | A...B]\nReads a piped diff or HEAD by default. Use -plan FILE to apply a local JSON plan offline.\nSet OPENAI_API_KEY or ANTHROPIC_API_KEY, MEAT_MODEL and optionally MEAT_CACHE.\n") ?? ()
-            return 0
-        }
-        if a == "-json" || a == "--json" { json = true }
-        else if a == "-no-cache" || a == "--no-cache" { fresh = true }
-        else if a == "-model" || a == "--model" || a == "-plan" {
-            if i == args.len() { return fail_cli("missing value for $a") }
-            if a == "-plan" { plan_path = args[i].clone() } else { model = args[i].clone() }
-            i += 1
-        } else if a.starts_with("-model=") { model = a[7..a.len()].clone() }
-        else {
-            if rev != "" { return fail_cli("select one diff source") }
-            if a == "--staged" { rev = "-staged" }
-            else if a.starts_with("-") && a != "-w" && a != "-staged" { return fail_cli("unknown flag $a") }
-            else { rev = a.clone() }
-        }
-    }
+    let options = parse_args(std.os.args())
+    if options.help { std.sys.Stdio.eprintln(usage()); return 0 }
+    if options.misuse { return misused(options.error) }
+    if options.error != "" { return fail_cli(options.error) }
+    let json = options.json
+    let model = options.model.clone()
+    if model == "" { model = env("MEAT_MODEL") }
     if model == "" { model = "gpt-5.6-sol" }
-    let diff = source(rev)
-    if diff.trim() == "" { return fail_cli("no diff to read, invalid revision, or input over 4 MiB") }
-    if diff.len() > 4194304 { return fail_cli("input exceeds 4 MiB") }
-    let best = Answer {}
-    if plan_path != "" {
-        let data = std.sys.Fs.read_text(plan_path) ?? return fail_cli("cannot read plan")
+    let input = source(options.rev)
+    if input.error != "" { return fail_cli(input.error) }
+    let diff = move input.diff
+    if diff.trim() == "" { return fail_cli("no diff to read (${input.name})") }
+    if diff.len() > 4194304 { return fail_cli(too_large()) }
+    if options.plan != "" {
+        let data = std.sys.Fs.read_text(options.plan) ?? return fail_cli("cannot read the plan ${options.plan}")
         let parsed = parse_plan(data)
         if parsed.error != "" { return fail_cli("invalid plan: ${parsed.error}") }
-        best.reading = apply(diff,parsed.plan)
-        best.summary = std.json.Cursor.new(data).str_or("summary","Offline plan") ?? "Offline plan"
-    } else {
-        let home = env("HOME")
-        let dir = std.sys.Env.var("MEAT_CACHE") ?? if home == "" { "" } else { "$home/.meat" }
-        let path = ""
-        let source = Masked {}
-        if dir != "" {
-            let protocol = "blood-v7${rubric()}${openai_tools()}${claude_tools()}${prompt("",[],true)}${prompt("",[],false)}${user_prompt_moves()}${no_tool_call_nudge()}"
-            source = mask_volatile("$protocol\n$model\n",diff)
-            let key = std.enc.hex_32(std.crypto.sha256(source.text))
-            path = "$dir/$key.json"
-        }
-        if dir != "" && !fresh {
-            let cached = std.sys.Fs.read_text(path) ?? ""
-            if (try std.json.decode<CacheEntry>(cached)) is .Ok(entry) {
-                let r = move entry.result
-                if restore_volatile(mut r,entry.volatile,source.lines) { render(r,json); return 0 }
+        let reading = apply(diff,parsed.plan)
+        if reading.error != "" { return fail_cli(reading.error) }
+        render(output(Answer { summary:std.json.Cursor.new(data).str_or("summary","Offline plan") ?? "Offline plan",reading:move reading }),json)
+        return 0
+    }
+    let home = env("HOME")
+    let dir = std.sys.Env.var("MEAT_CACHE") ?? if home == "" { "" } else { "$home/.meat" }
+    let path = ""
+    let masked = Masked {}
+    if dir != "" {
+        let protocol = "blood-v7${rubric()}${openai_tools()}${claude_tools()}${prompt("",[],true)}${prompt("",[],false)}${user_prompt_moves()}${no_tool_call_nudge()}"
+        masked = mask_volatile("$protocol\n$model\n",diff)
+        let key = std.enc.hex_32(std.crypto.sha256(masked.text))
+        path = "$dir/$key.json"
+        let cached = if options.fresh { "" } else { std.sys.Fs.read_text(path) ?? "" }
+        if (try std.json.decode<CacheEntry>(cached)) is .Ok(entry) {
+            let r = move entry.result
+            if restore_volatile(mut r,entry.volatile,masked.lines) {
+                render(r,json)
+                std.sys.Stdio.eprintln("\nmeat: cached (sha ${key[0..12]})")
+                return 0
             }
         }
-        let p = provider(model)
-        if p.url == "" { return fail_cli("set ${p.key} or a provider base URL") }
-        let root = repo_root()
-        best = abridge(p,root,diff,!json && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2))
-        if best.reading.error != "" { return fail_cli(best.reading.error) }
-        if dir != "" {
-            std.sys.Fs.create_dir_mode(dir,448) ?? ()
-            std.sys.Fs.write_atomic(path,std.json.encode(CacheEntry { result:output(best),volatile:source.lines.clone() })) ?? ()
-        }
     }
+    let start = std.sys.Clock.now()
+    let p = provider(model)
+    if p.url == "" { return fail_cli("no ${if p.anth { "Anthropic" } else { "OpenAI" }} credentials: set ${p.key} or a provider base URL, or run on an exe.dev VM with an attached \"llm\" integration") }
+    let progress = Progress { on:!json && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2) }
+    let best = abridge(p,repo_root(),diff,progress)
+    tell(progress,"")
     if best.reading.error != "" { return fail_cli(best.reading.error) }
+    if dir != "" {
+        std.sys.Fs.create_dir_mode(dir,448) ?? ()
+        std.sys.Fs.write_atomic(path,std.json.encode(CacheEntry { result:output(best),volatile:masked.lines.clone() })) ?? ()
+    }
+    let elapsed = std.sys.Clock.now()-start
     render(output(best),json)
+    std.sys.Stdio.eprintln("\nmeat: tokens in=${best.input} out=${best.output} in ${seconds(elapsed)}")
     0
 }
 
