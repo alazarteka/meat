@@ -911,18 +911,21 @@ func (e *chunkError) Unwrap() error { return e.err }
 // chunk, and merges the results: reading diffs are concatenated in original
 // order (dropping a continuation piece's replicated metadata once its file
 // has surfaced), summaries are deduplicated and joined, token usage is
-// summed. The per-run wall-clock budget applies to each chunk individually.
+// summed. The per-run wall-clock budget applies to each chunk individually,
+// from the moment it starts. Models that allow it run several chunks at once
+// (see parallel.go); the merge does not depend on the order they finish in.
 func abridgeChunked(ctx context.Context, model Model, req Request) (*Result, error) {
 	chunks, err := splitDiffForAbridging(req.UnifiedDiff, singleRunDiffBytes)
 	if err != nil {
 		return nil, fmt.Errorf("meat: %w", err)
 	}
-	modelChunks := 0
+	var agentChunks []diffChunk // those that need an agent run
 	for _, c := range chunks {
 		if !c.passthrough {
-			modelChunks++
+			agentChunks = append(agentChunks, c)
 		}
 	}
+	modelChunks := len(agentChunks)
 	wholeMoves := detectedMovesInDiff(req.UnifiedDiff)
 	progress := req.Progress
 	if progress == nil {
@@ -930,6 +933,23 @@ func abridgeChunked(ctx context.Context, model Model, req Request) (*Result, err
 	}
 	if modelChunks > 0 {
 		progress(fmt.Sprintf("large diff: abridging %d chunks", modelChunks))
+	}
+	status := &chunkProgress{emit: progress}
+	results, err := runChunks(ctx, modelChunks, chunkWorkersFor(model), func(ctx context.Context, i int, gate *chunkGate) (*Result, error) {
+		label := fmt.Sprintf("chunk %d/%d", i+1, modelChunks)
+		sub := req
+		sub.UnifiedDiff = agentChunks[i].text
+		sub.Progress = func(msg string) { status.update(label, msg, gate != nil) }
+		opts := runOptions{chunkRun: true, chunkMoves: mapMovesToChunk(wholeMoves, agentChunks[i].origins), gate: gate}
+		res, err := abridgeOne(ctx, model, sub, opts)
+		if err != nil {
+			return nil, &chunkError{label: label, err: err}
+		}
+		status.finished()
+		return res, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	merged := &Result{}
@@ -954,16 +974,8 @@ func abridgeChunked(ctx context.Context, model Model, req Request) (*Result, err
 			appendPiece(chunk.text)
 			continue
 		}
+		res := results[run]
 		run++
-		label := fmt.Sprintf("chunk %d/%d", run, modelChunks)
-		sub := req
-		sub.UnifiedDiff = chunk.text
-		sub.Progress = func(msg string) { progress(label + ": " + msg) }
-		opts := runOptions{chunkRun: true, chunkMoves: mapMovesToChunk(wholeMoves, chunk.origins)}
-		res, err := abridgeOne(ctx, model, sub, opts)
-		if err != nil {
-			return nil, &chunkError{label: label, err: err}
-		}
 		merged.InputTokens += res.InputTokens
 		merged.OutputTokens += res.OutputTokens
 		if strings.TrimSpace(res.SmartDiff) != "" {

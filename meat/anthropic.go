@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -187,21 +188,51 @@ func postWithRetry(ctx context.Context, client *http.Client, url, apiKey string,
 	})
 }
 
+// retryDelay is the wait before retry n (1-based): 1s, 2s, 4s, then 8s. Only
+// retries the provider scheduled itself get that far.
+func retryDelay(n int) time.Duration {
+	return retryBaseDelay << min(max(n-1, 0), 3)
+}
+
+// retriesExhaustedError marks a transient failure that outlasted its retries,
+// as opposed to one that retrying could not help.
+type retriesExhaustedError struct {
+	attempts int
+	err      error
+}
+
+func (e *retriesExhaustedError) Error() string {
+	return fmt.Sprintf("after %d attempts: %v", e.attempts, e.err)
+}
+func (e *retriesExhaustedError) Unwrap() error { return e.err }
+
 // postJSONWithRetry POSTs one JSON request, retrying transient failures (429
-// rate limits, 5xx, and transport errors) with exponential backoff. Successful
-// streaming responses are read to completion and returned as raw bytes.
+// rate limits, 5xx, and transport errors) with exponential backoff. A
+// Retry-After on a throttling status sets the wait instead, and such retries
+// are bounded by ctx rather than by maxAttempts. Successful streaming
+// responses are read to completion and returned as raw bytes.
+//
+// Among concurrently running chunks a throttled request is not retried here
+// but returned to their gate, so one rejection slows all of them.
 func postJSONWithRetry(ctx context.Context, client *http.Client, url string, body []byte, provider string, setHeaders func(*http.Request)) ([]byte, error) {
 	var lastErr error
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	var hint time.Duration
+	unhinted := 0 // failures that count towards maxAttempts
+	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
-			// 1s, 2s, 4s — modest; the Abridge wall-clock budget is the real cap.
-			delay := retryBaseDelay << (attempt - 1)
+			if hint == 0 {
+				if unhinted++; unhinted >= maxAttempts {
+					return nil, &retriesExhaustedError{attempts: attempt, err: lastErr}
+				}
+			}
+			// Modest; the Abridge wall-clock budget is the real cap.
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
-			case <-time.After(delay):
+			case <-time.After(max(retryDelay(attempt), hint)):
 			}
 		}
+		hint = 0
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 		if err != nil {
@@ -233,8 +264,21 @@ func postJSONWithRetry(ctx context.Context, client *http.Client, url string, bod
 		if !retryableStatus(httpResp.StatusCode) {
 			return nil, lastErr
 		}
+		// OpenAI also answers 429 when the account is out of credit; no pause
+		// or slower pace helps there.
+		if !throttlingStatus(httpResp.StatusCode) || bytes.Contains(raw, []byte("insufficient_quota")) {
+			continue
+		}
+		hint = retryAfter(httpResp.Header.Get("Retry-After"), time.Now())
+		// A wait that cannot fit is no use as a schedule: keep to the plain
+		// backoff, which fails within seconds if the provider means it.
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= hint {
+			hint = 0
+		}
+		if gate, ok := ctx.Value(chunkGateKey{}).(*chunkGate); ok && gate.contended() {
+			return nil, &throttledError{err: lastErr, hint: hint}
+		}
 	}
-	return nil, fmt.Errorf("after %d attempts: %w", maxAttempts, lastErr)
 }
 
 // retryableStatus reports whether an HTTP status is worth retrying: request
@@ -242,6 +286,25 @@ func postJSONWithRetry(ctx context.Context, client *http.Client, url string, bod
 // overloaded_error).
 func retryableStatus(code int) bool {
 	return code == http.StatusRequestTimeout || code == http.StatusTooManyRequests || code >= 500
+}
+
+// throttlingStatus reports whether an HTTP status asks for a slower pace.
+func throttlingStatus(code int) bool {
+	return code == http.StatusTooManyRequests || code == http.StatusServiceUnavailable || code == 529
+}
+
+// retryAfter parses a Retry-After value, either seconds or an HTTP date. It
+// returns 0 for a missing, malformed or already elapsed one.
+func retryAfter(value string, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	if seconds, err := strconv.Atoi(value); err == nil {
+		// Clamped so that a huge value cannot overflow time.Duration.
+		return time.Duration(min(max(seconds, 0), 24*60*60)) * time.Second
+	}
+	if at, err := http.ParseTime(value); err == nil {
+		return max(at.Sub(now), 0)
+	}
+	return 0
 }
 
 func toAntTools(tools []Tool) []antTool {

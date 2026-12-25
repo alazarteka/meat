@@ -71,7 +71,8 @@ type Request struct {
 	// Progress, when non-nil, receives short human-readable status updates as
 	// the run proceeds (one per model turn and per tool call; chunked runs
 	// prefix each update with its chunk). Callers use it for interactive
-	// feedback; it must not block.
+	// feedback; it must not block. Calls never overlap, but chunked runs may
+	// make them from different goroutines.
 	Progress func(msg string)
 }
 
@@ -87,6 +88,9 @@ type runOptions struct {
 	// split across chunks cannot be enforced — a documented cost of chunking.
 	chunkRun   bool
 	chunkMoves []detectedMove
+	// gate, when non-nil, admits this run's model calls alongside those of
+	// concurrently running chunks (see parallel.go).
+	gate *chunkGate
 }
 
 // Result is the abridged reading diff. The json tags give embedders and the
@@ -141,9 +145,7 @@ func abridgeOne(ctx context.Context, model Model, req Request, opts runOptions) 
 		maxTurns = defaultMaxTurns
 	}
 
-	callerCtx := ctx
-	ctx, cancel := context.WithTimeout(ctx, abridgeBudget)
-	defer cancel()
+	deadline := time.Now().Add(abridgeBudget)
 
 	tb := &toolbox{root: req.RepoRoot, rawDiff: req.UnifiedDiff, noMoves: opts.chunkRun, moves: opts.chunkMoves}
 	tools := tb.tools()
@@ -164,9 +166,12 @@ func abridgeOne(ctx context.Context, model Model, req Request, opts runOptions) 
 
 	for turn := 0; turn < maxTurns; turn++ {
 		progress(fmt.Sprintf("thinking (turn %d)", turn+1))
-		resp, err := model.Generate(ctx, systemPrompt, messages, tools)
+		resp, queued, err := opts.gate.generate(ctx, deadline, func(ctx context.Context) (*Response, error) {
+			return model.Generate(ctx, systemPrompt, messages, tools)
+		})
+		deadline = deadline.Add(queued)
 		if err != nil {
-			if fallback != nil && callerCtx.Err() == nil {
+			if fallback != nil && ctx.Err() == nil {
 				fallback.InputTokens = inTok
 				fallback.OutputTokens = outTok
 				return fallback, nil
@@ -178,13 +183,14 @@ func abridgeOne(ctx context.Context, model Model, req Request, opts runOptions) 
 
 		messages = append(messages, Message{Role: RoleAssistant, Content: resp.Content})
 
+		toolCtx, cancel := context.WithDeadline(ctx, deadline)
 		var results []Block
 		for _, b := range resp.Content {
 			if b.Type != "tool_use" {
 				continue
 			}
 			progress(describeToolCall(b))
-			out, isErr := tb.run(ctx, b.ToolName, b.ToolInput)
+			out, isErr := tb.run(toolCtx, b.ToolName, b.ToolInput)
 			results = append(results, Block{
 				Type:       "tool_result",
 				ToolUseID:  b.ID,
@@ -192,6 +198,7 @@ func abridgeOne(ctx context.Context, model Model, req Request, opts runOptions) 
 				ToolError:  isErr,
 			})
 		}
+		cancel()
 
 		if tb.submitSeen {
 			candidate := &Result{
@@ -225,7 +232,7 @@ func abridgeOne(ctx context.Context, model Model, req Request, opts runOptions) 
 	}
 
 	if fallback != nil {
-		if err := callerCtx.Err(); err != nil {
+		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("meat: caller context: %w", err)
 		}
 		fallback.InputTokens = inTok

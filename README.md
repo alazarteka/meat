@@ -26,4 +26,5 @@ it pre-processes it.
 
 Very large diffs are split at file and hunk boundaries and abridged
 chunk by chunk (up to a few MB), so one huge commit still produces a
-single merged reading diff — it just takes proportionally longer.
+single merged reading diff. Chunks run side by side, fewer at a time when
+the provider rate-limits.
