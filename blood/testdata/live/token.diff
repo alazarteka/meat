@@ -1,0 +1,24 @@
+diff --git a/token.go b/token.go
+--- a/token.go
++++ b/token.go
+@@ -1,14 +1,15 @@
+ package auth
+ 
+ import (
+-	"math/rand"
++	"crypto/rand"
++	"encoding/hex"
+     "fmt"
+ )
+ 
+ func NewToken() string {
+ 	b := make([]byte, 16)
+-	for i := range b {
+-		b[i] = byte(rand.Intn(256))
+-	}
+-	return fmt.Sprintf("%x", b)
++	if _, err := rand.Read(b); err != nil {
++		panic(err)
++	}
++	return fmt.Sprintf("%s", hex.EncodeToString(b))
+ }

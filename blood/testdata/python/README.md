@@ -36,19 +36,20 @@ When revising a plan:
 - leave import hiding to the compiler and preserve identical treatment for both
   sides of every detected exact move.
 
-Regenerate snapshots only after reviewing the semantic assertions and budgets:
+Regenerate a snapshot only after reviewing it against the rules above and the
+budgets, from the `blood` directory:
 
 ```sh
-UPDATE_GOLDEN=1 go test ./meat -run TestPythonGoldenCommits
+bin/meat -json -plan testdata/python/NAME.plan.json < testdata/python/NAME.diff | jq -j .smart_diff
 ```
 
 Do not raise a budget just to bless a larger snapshot; document the semantic
 anchor that requires the extra rows first. These compiler goldens should only
 be regenerated as part of deliberate corpus tuning, not routine rubric edits.
 
-`TestPythonGoldenCommits` is the hard gate: it is hermetic and locks exact
-snapshot bytes, semantic anchors, move behavior, and the absolute budgets above.
-The opt-in `TestRubric_PythonGoldenCommits` is instead a costed, stochastic smoke
+The "golden" tests in `plan_tests.blood` are the hard gate: they need no network
+and lock the exact snapshot bytes, and with them the anchors, moves and budgets
+above. The opt-in `MEAT_E2E=1 python3 tests/live.py` is instead a costed, stochastic smoke
 test of the configured model. It requires unconditional import absence, a small
 set of stable semantic minima, and broad retention ceilings calibrated from
 recorded and review runs; it deliberately does not demand the hand-authored

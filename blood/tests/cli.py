@@ -122,6 +122,8 @@ with (
     refused(1, "reading HEAD (are you in a git repo?): git show", cwd=outside)
     refused(1, "not a git repository", cwd=outside)
     refused(1, "credentials", OPENAI_BASE_URL="", OPENAI_API_KEY="")
+    refused(1, "limit", stdin=b"+" * (4 * 1024 * 1024 + 1))
+    refused(1, "combined", stdin=b"diff --cc a\n@@@ -1,1 -1,1 +1,1 @@@\n- a\n -b\n++c\n")
     assert not server.seen
 
     # Plain output, with the footer kept apart from it.
@@ -129,6 +131,7 @@ with (
     want = "# Changed it\n# kept 2/2 changed lines in 1/1 files\n\ncommit "
     assert code == 0 and out.startswith(want) and out.endswith("\n-one\n+two\n"), out
     assert re.fullmatch(r"\nmeat: tokens in=70 out=7 in [\d.]+s\n", err), err
+    assert server.seen[-1]["model"] == "gpt-5.6-sol"
     for args in [["HEAD"], ["--model=gpt-x", "HEAD"], ["-model", "gpt-x"]]:
         assert meat(*args)[1] == out
     assert [r["model"] for r in server.seen[-2:]] == ["gpt-x", "gpt-x"]
@@ -174,7 +177,11 @@ with (
     assert again[:2] == first[:2] and len(server.seen) == count
     assert re.fullmatch(r"\nmeat: cached \(sha [0-9a-f]{12}\)\n", again[2]), again
     assert "tokens in=70" in meat("-no-cache", **saved)[2]
-    assert len(server.seen) == count + 1
+    assert "tokens in=70" in meat("-model", "gpt-other", **saved)[2]
+    assert len(server.seen) == count + 2
+    folder = pathlib.Path(tmp, "elsewhere")
+    refused(1, "credentials", MEAT_CACHE=str(folder), OPENAI_BASE_URL="", OPENAI_API_KEY="")
+    assert not list(folder.glob("*.json"))
 
     # On a terminal: one line of progress that is wiped, git's colors, git's pager.
     shown = terminal("HEAD~1", GIT_PAGER="cat")

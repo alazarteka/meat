@@ -1,0 +1,17 @@
+diff --git a/test_plugin.py b/test_plugin.py
+--- a/test_plugin.py
++++ b/test_plugin.py
+@@ -0,0 +1,13 @@
++def test_plugin(pytester):
++    pytester.makeconftest(
++        """
++        import warnings
++        import pytest
++
++        @pytest.hookimpl(tryfirst=True)
++        def pytest_configure():
++            warnings.warn("boom", UserWarning)
++        """
++    )
++    result = pytester.runpytest()
++    assert result.ret == 0

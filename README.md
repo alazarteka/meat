@@ -9,13 +9,18 @@ or imports. You need to review concepts, algorithm choices, architecture.
 So meat uses a model to reduce a diff to the important parts.
 It shows you the meat.
 
-This branch also includes a [Linux CLI written in Blood](blood/README.md). Both implementations use the same review rubric and share test fixtures.
+## Install
 
-## Install the Go CLI
+meat is written in [Blood](https://github.com/anomalyco/blood) and runs on Linux and macOS. Install Blood 0.0.22, Clang 16 or newer, Make and Git (on Linux also libcurl), then:
 
 ```
-go install meat.dev/cmd/meat@latest
+git clone https://github.com/alazarteka/meat
+cd meat/blood
+make build
+cp bin/meat ~/.local/bin/   # or any directory on your PATH
 ```
+
+Set `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. Settings, tests and the layout of the code are in [blood/README.md](blood/README.md).
 
 Run with `meat` to review the latest commit.
 It takes git-looking parameters to pick commits to review.

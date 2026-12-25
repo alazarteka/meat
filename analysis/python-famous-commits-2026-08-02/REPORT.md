@@ -50,9 +50,9 @@ inspection, not only the three diff payloads.
 **Commit:** `526b1b414d8e215bf627b5722df12a09346dbf6b`, committed June 8,
 2026, “Refs CVE-2026-48587 -- Added helper to properly split header values.”
 
-- [Original Python diff](../../meat/testdata/python/django-526b1b414d8e.diff)
+- [Original Python diff](../../blood/testdata/python/django-526b1b414d8e.diff)
 - [Live Meat output](django.live.diff) · [full JSON](django.live.json)
-- [Reviewed reference](../../meat/testdata/python/django-526b1b414d8e.golden.diff)
+- [Reviewed reference](../../blood/testdata/python/django-526b1b414d8e.golden.diff)
 
 ### What the commit does
 
@@ -115,9 +115,9 @@ currently shows.
 “request context tracks session access.” Its `CHANGES.rst` entry links the change
 to GHSA-68rp-wp8r-4726 and calls out key-only operations such as `in` and `len`.
 
-- [Original Python diff](../../meat/testdata/python/flask-c17f37939073.diff)
+- [Original Python diff](../../blood/testdata/python/flask-c17f37939073.diff)
 - [Live Meat output](flask.live.diff) · [full JSON](flask.live.json)
-- [Reviewed reference](../../meat/testdata/python/flask-c17f37939073.golden.diff)
+- [Reviewed reference](../../blood/testdata/python/flask-c17f37939073.golden.diff)
 
 ### What the commit does
 
@@ -175,9 +175,9 @@ pair plus the POST and read-only GET `accessed`/`modified` outcomes.
 “Apply warning filters to `pytest_configure` (#14760).” It fixes pytest issue
 #10128.
 
-- [Original Python diff](../../meat/testdata/python/pytest-b4e846616cbb.diff)
+- [Original Python diff](../../blood/testdata/python/pytest-b4e846616cbb.diff)
 - [Live Meat output](pytest.live.diff) · [full JSON](pytest.live.json)
-- [Reviewed reference](../../meat/testdata/python/pytest-b4e846616cbb.golden.diff)
+- [Reviewed reference](../../blood/testdata/python/pytest-b4e846616cbb.golden.diff)
 
 ### What the commit does
 
