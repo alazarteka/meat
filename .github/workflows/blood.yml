@@ -22,7 +22,7 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -qy libcurl4-openssl-dev
       - name: Install Blood
         run: |
-          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/$INSTALLER/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          curl -fsSL --retry 5 "https://raw.githubusercontent.com/anomalyco/blood/$INSTALLER/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
           echo "$INSTALLER_SHA256  $RUNNER_TEMP/install.sh" | shasum -a 256 -c -
           sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
