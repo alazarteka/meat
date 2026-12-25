@@ -176,9 +176,18 @@ priv fn handle(mut best: Answer,mut accepted: bool,root: str,piece: Piece,call: 
     Outcome { text:move text }
 }
 
+priv fn doing(name: str,input: str) -> str {
+    let c = std.json.Cursor.new(input)
+    if name == "read_file" { return "read_file ${field(c,"path")}" }
+    if name == "grep" { return "grep ${quote(field(c,"pattern"))}" }
+    if name == "preview_plan" { return "previewing" }
+    if name == "submit" { return "submitting" }
+    name.clone()
+}
+
 priv fn user_message(s: str) -> str { "{\"role\":\"user\",\"content\":${quote(s)}}" }
 
-priv fn ask(p: Provider,root: str,piece: Piece,interactive: bool,gate: std.sync.Mutex<Gate>) -> Answer needs { Http, std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio } {
+priv fn ask(p: Provider,root: str,piece: Piece,progress: Progress,gate: std.sync.Mutex<Gate>) -> Answer needs { Http, std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio } {
     let history: Vec<str> = [user_message(prompt(piece.data,piece.moves,root != ""))]
     let response_buf = std.bytes.Bytes.new()
     let best = Answer {}
@@ -187,7 +196,7 @@ priv fn ask(p: Provider,root: str,piece: Piece,interactive: bool,gate: std.sync.
     for turn in 0..24 {
         let now = std.sys.Clock.now()
         if now >= deadline { best.late = true; problem = "the model did not submit a valid plan within 4 minutes"; break }
-        if interactive { std.sys.Stdio.eprintln("meat: ${p.model}, turn ${turn+1}") }
+        tell(progress,"thinking (turn ${turn+1})")
         let response = call(p,request(p,history,root != ""),mut deadline,gate,mut response_buf)
         best.late = response.late
         if response.text == "" { problem = "provider request failed: ${response.error}"; break }
@@ -211,6 +220,7 @@ priv fn ask(p: Provider,root: str,piece: Piece,interactive: bool,gate: std.sync.
             if kind != "function_call" && kind != "tool_use" { continue }
             let id = quote(field(item,if p.anth { "id" } else { "call_id" }))
             let args = if p.anth { raw(item.field("input") ?? break) } else { field(item,"arguments") }
+            tell(progress,doing(field(item,"name"),args))
             let outcome = handle(mut best,mut accepted,root,piece,Invocation {name:field(item,"name"),input:move args})
             let result = quote(outcome.text)
             if p.anth { replies.push("{\"type\":\"tool_result\",\"tool_use_id\":$id,\"content\":$result${if outcome.failed { ",\"is_error\":true" } else { "" }}}") }

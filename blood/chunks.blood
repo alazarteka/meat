@@ -3,15 +3,16 @@ namespace meat
 pub fn abridge_with_model(model: str,root: str,diff: str) -> ResultData needs { Http, std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks } fails { ReviewError } {
     let p = provider(model)
     if p.url == "" { fail ReviewError { message:"missing provider configuration" } }
-    let a = abridge(p,root,diff,false)
+    let a = abridge(p,root,diff,Progress {})
     if a.reading.error != "" { fail ReviewError { message:a.reading.error.clone() } }
     output(a)
 }
 
 pub struct ReviewError { message: str }
 
-priv fn abridge(p: Provider,root: str,diff: str,interactive: bool) -> Answer needs { Http, std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks } {
-    if diff.len() > 4194304 { return Answer { reading:bad("input over 4 MiB") } }
+priv fn abridge(p: Provider,root: str,diff: str,progress: Progress) -> Answer needs { Http, std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks } {
+    if diff.trim() == "" { return Answer { summary:"No changes." } }
+    if diff.len() > 4194304 { return Answer { reading:bad(too_large()) } }
     let problem = unsupported(diff)
     if problem != "" { return Answer { reading:bad(problem) } }
     let fits = single(diff,PIECE_LIMIT)
@@ -20,11 +21,12 @@ priv fn abridge(p: Provider,root: str,diff: str,interactive: bool) -> Answer nee
     let parts: Vec<Piece> = []
     for piece in cuts.pieces { if !piece.prose { parts.push(piece.clone()) } }
     if parts.is_empty() { return Answer { summary:"Only imports and unchanged context; nothing to read.",reading:whole(diff) } }
+    if cuts.pieces.len() > 1 { tell(progress,"large diff: abridging ${parts.len()} chunks") }
     let workers: u64 = if cuts.pieces.len() == 1 { 0 } else { std.num.min(parts.len(),CHUNK_WORKERS) }
     let gate = std.sync.Mutex.new(Gate { limit:workers,max:workers,pooled:workers > 0 })
     defer { let _ = std.sync.Mutex.into_inner(move gate) }
-    let answers: Vec<Answer> = if workers == 0 { [ask(p,root,parts[0],interactive,gate)] } else {
-        std.tasks.for_n_bounded(parts.len(),workers,{ i => compete(p,root,parts[i],interactive,gate) })
+    let answers: Vec<Answer> = if workers == 0 { [ask(p,root,parts[0],progress,gate)] } else {
+        std.tasks.for_n_bounded(parts.len(),workers,{ i => compete(p,root,parts[i],numbered(progress,i,parts.len()),gate) })
     }
     if fits { return answers[0].clone() }
     gate.with { mut g => g.pooled = false }
@@ -32,7 +34,7 @@ priv fn abridge(p: Provider,root: str,diff: str,interactive: bool) -> Answer nee
         if answers[i].again {
             let input = answers[i].input
             let output = answers[i].output
-            answers[i] = ask(p,root,parts[i],interactive,gate)
+            answers[i] = ask(p,root,parts[i],numbered(progress,i,parts.len()),gate)
             answers[i].input += input
             answers[i].output += output
         }
@@ -43,6 +45,8 @@ priv fn abridge(p: Provider,root: str,diff: str,interactive: bool) -> Answer nee
     }
     merge(diff,cuts.pieces,answers)
 }
+
+priv fn numbered(p: Progress,i: u64,of: u64) -> Progress { Progress { on:p.on,label:"chunk ${i+1}/$of: " } }
 
 // What the diff holds before any of it is hidden. A cut leaves imports out, so
 // the pieces don't add up to it.

@@ -14,3 +14,4 @@ test: check build
 	python3 tests/integration.py
 	python3 tests/cache.py
 	python3 tests/agent.py
+	python3 tests/cli.py
