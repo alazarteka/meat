@@ -81,8 +81,12 @@ priv fn moves(lines: Vec<str>,rows: Vec<Row>) -> Vec<Pair> {
     pairs
 }
 
-priv fn move_hints(lines: Vec<str>) -> str {
-    let pairs = moves(lines,classify(lines))
+priv fn moved_blocks(diff: str) -> Vec<Pair> {
+    let lines = diff.lines()
+    moves(lines,classify(lines))
+}
+
+priv fn move_hints(pairs: Vec<Pair>) -> str {
     let hints: Vec<str> = []
     for pair in pairs {
         if hints.len() == 12 { hints.push("and ${pairs.len()-12} more"); break }

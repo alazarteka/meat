@@ -4,12 +4,12 @@ priv fn quote(s: str) -> str { std.json.encode(s) }
 priv fn raw(c: std.json.Cursor) -> str { std.text.from_utf8_slice(c.raw() ?? return "") ?? "" }
 priv fn field(c: std.json.Cursor,key: str) -> str { c.str_or(key,"") ?? "" }
 
-priv fn prompt(diff: str,tools: bool) -> str {
+priv fn prompt(diff: str,pairs: Vec<Pair>,tools: bool) -> str {
     let lines = diff.lines()
     let width = std.text.show(lines.len()).len()
     let out = user_prompt_intro()
     out.push(user_prompt_imports())
-    let hints = move_hints(lines)
+    let hints = move_hints(pairs)
     if hints != "" { out.push(user_prompt_moves().replace("%s",hints)) }
     out.push(if tools { user_prompt_tools() } else { user_prompt_no_tools() })
     out.push(user_prompt_protocol())
@@ -72,12 +72,12 @@ priv struct Answer {
 
 priv struct Invocation { name: str, input: str }
 
-priv fn handle(mut best: Answer,root: str,diff: str,call: Invocation) -> str needs { std.sys.Process,std.sys.Fs } {
+priv fn handle(mut best: Answer,root: str,piece: Piece,call: Invocation) -> str needs { std.sys.Process,std.sys.Fs } {
     let name = call.name
     let input = call.input
     if name != "submit" && name != "preview_plan" { return inspect_repo(root,name,input) }
     let plan = parse_plan(input) ?? return "invalid plan, include remove, replace and fold arrays"
-    let r = apply(diff,plan)
+    let r = apply_with(piece.data,plan,piece.moves)
     if r.error != "" { return "invalid plan: ${r.error}" }
     if name == "submit" {
         let summary = field(std.json.Cursor.new(input),"summary")
@@ -91,8 +91,8 @@ priv fn handle(mut best: Answer,root: str,diff: str,call: Invocation) -> str nee
 
 priv fn user_message(s: str) -> str { "{\"role\":\"user\",\"content\":${quote(s)}}" }
 
-priv fn ask(p: Provider,root: str,diff: str,interactive: bool,gate: std.sync.Mutex<Gate>) -> Answer needs { Http, std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio } {
-    let history: Vec<str> = [user_message(prompt(diff,root != ""))]
+priv fn ask(p: Provider,root: str,piece: Piece,interactive: bool,gate: std.sync.Mutex<Gate>) -> Answer needs { Http, std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio } {
+    let history: Vec<str> = [user_message(prompt(piece.data,piece.moves,root != ""))]
     let response_buf = std.bytes.Bytes.new()
     let best = Answer {}
     let deadline = std.sys.Clock.now()+240000000000
@@ -121,7 +121,7 @@ priv fn ask(p: Provider,root: str,diff: str,interactive: bool,gate: std.sync.Mut
             if kind != "function_call" && kind != "tool_use" { continue }
             let id = quote(field(item,if p.anth { "id" } else { "call_id" }))
             let args = if p.anth { raw(item.field("input") ?? break) } else { field(item,"arguments") }
-            let result = quote(handle(mut best,root,diff,Invocation {name:field(item,"name"),input:move args}))
+            let result = quote(handle(mut best,root,piece,Invocation {name:field(item,"name"),input:move args}))
             if p.anth { replies.push("{\"type\":\"tool_result\",\"tool_use_id\":$id,\"content\":$result}") }
             else { replies.push("{\"type\":\"function_call_output\",\"call_id\":$id,\"output\":$result}") }
         }

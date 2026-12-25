@@ -117,7 +117,7 @@ priv fn run_cli() -> u8 needs { Http, std.sys.Stdio,std.sys.Env,std.sys.Process,
         let path = ""
         let source = Masked {}
         if dir != "" {
-            let protocol = "blood-v5${rubric()}${openai_tools()}${claude_tools()}${prompt("",true)}${prompt("",false)}${user_prompt_moves()}${no_tool_call_nudge()}"
+            let protocol = "blood-v6${rubric()}${openai_tools()}${claude_tools()}${prompt("",[],true)}${prompt("",[],false)}${user_prompt_moves()}${no_tool_call_nudge()}"
             source = mask_volatile("$protocol\n$model\n",diff)
             let key = std.enc.hex_32(std.crypto.sha256(source.text))
             path = "$dir/$key.json"

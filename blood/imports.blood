@@ -14,8 +14,8 @@ priv fn guard_imports(lines: Vec<str>,mut rows: Vec<Row>) {
         if !suite(text) { continue }
         let j = i+1
         if j >= lines.len() || !rows[j].auto || rows[j].mark == "-" { continue }
-        while j < lines.len() && rows[j].hunk == rows[i].hunk && hidden(rows[j]) { j += 1 }
-        if j == i+1 { continue }
+        // Blank rows after the imports don't end the suite.
+        while j < lines.len() && rows[j].hunk == rows[i].hunk && (hidden(rows[j]) || source_body(lines[j]).trim() == "") { j += 1 }
         let depth = indent(source_body(lines[i]))
         if j < lines.len() && rows[j].hunk == rows[i].hunk && indent(source_body(lines[j])) > depth { continue }
         if text == "if TYPE_CHECKING:" || text == "if typing.TYPE_CHECKING:" { rows[i].auto = true; continue }
@@ -40,6 +40,11 @@ test "mixed Python guard retains shape" {
     let diff = "diff --git a/a.py b/a.py\n@@\n+try:\n+    import fast_json\n+except ImportError:\n+    fast_json = None\n+value = fast_json\n"
     let r = apply(diff,Plan { remove:[],fold:[],replace:[] })
     assert r.text.contains("+try:\n+    ...\n+except ImportError:")
+}
+
+test "a body after imports and a blank row needs no placeholder" {
+    let diff = "diff --git a/a.py b/a.py\n@@\n+def f():\n+    import json\n+\n+    return json.dumps(1)\n"
+    assert !apply(diff,Plan { remove:[],fold:[],replace:[] }).text.contains("...")
 }
 
 // A newly added package clause and blank lines may only frame imports.
