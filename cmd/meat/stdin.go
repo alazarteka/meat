@@ -3,6 +3,8 @@ package main
 import (
 	"io"
 	"os"
+
+	"meat.dev/meat"
 )
 
 // stdinIsPiped reports whether stdin has data piped/redirected into it (as
@@ -17,6 +19,10 @@ func stdinIsPiped() bool {
 	return fi.Mode()&os.ModeCharDevice == 0
 }
 
-func readAllStdin() ([]byte, error) {
-	return io.ReadAll(os.Stdin)
+// readBounded reads a diff, stopping one byte past the size limit. That extra
+// byte is how checkDiff tells an oversize diff from one exactly at the limit;
+// the rest would only be buffered to be thrown away.
+func readBounded(r io.Reader) (string, error) {
+	data, err := io.ReadAll(io.LimitReader(r, meat.MaxTotalDiffBytes+1))
+	return string(data), err
 }

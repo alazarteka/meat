@@ -29,6 +29,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"flag"
 	"fmt"
@@ -106,8 +107,8 @@ func main() {
 	if err != nil {
 		fatal("%v", err)
 	}
-	if strings.TrimSpace(diff) == "" {
-		fatal("no diff to read (%s)", source)
+	if err := checkDiff(diff, source); err != nil {
+		fatal("%v", err)
 	}
 
 	// Progress feedback is strictly interactive: only when BOTH stdout and
@@ -223,7 +224,8 @@ func run(ctx context.Context, o runOpts) error {
 //   - stdin, when piped;
 //   - otherwise `git show` of the top commit (HEAD) in the current repo.
 //
-// The second return value names the source for error messages.
+// The second return value names the source for error messages. The diff is cut
+// off just past meat.MaxTotalDiffBytes; checkDiff rejects those.
 func readDiff(args []string, staged, worktree bool) (string, string, error) {
 	if staged && worktree {
 		return "", "", fmt.Errorf("-staged and -w are mutually exclusive")
@@ -266,11 +268,11 @@ func readDiff(args []string, staged, worktree bool) (string, string, error) {
 		return out, rev, nil
 	}
 	if stdinIsPiped() {
-		data, err := readAllStdin()
+		data, err := readBounded(os.Stdin)
 		if err != nil {
 			return "", "stdin", err
 		}
-		return string(data), "stdin", nil
+		return data, "stdin", nil
 	}
 	// No pipe and no revision: summarize the top commit.
 	out, err := gitShow("HEAD")
@@ -278,6 +280,18 @@ func readDiff(args []string, staged, worktree bool) (string, string, error) {
 		return "", "HEAD", fmt.Errorf("reading HEAD (are you in a git repo?): %w", err)
 	}
 	return out, "HEAD", nil
+}
+
+// checkDiff rejects input not worth sending to the model. The size of an
+// oversize diff is unknown, because readDiff stops reading at the limit.
+func checkDiff(diff, source string) error {
+	if strings.TrimSpace(diff) == "" {
+		return fmt.Errorf("no diff to read (%s)", source)
+	}
+	if len(diff) > meat.MaxTotalDiffBytes {
+		return fmt.Errorf("diff is over the %dMB limit — try a narrower range (a single commit, or per-file with `git diff -- <path> | meat`)", meat.MaxTotalDiffBytes>>20)
+	}
+	return nil
 }
 
 // gitShow shows one commit's diff. Plain `git show` on a merge commit emits NO
@@ -295,16 +309,36 @@ func isRevRange(rev string) bool {
 	return strings.Contains(rev, "..")
 }
 
+// git runs a git command and returns its output, read as by readBounded.
 func git(args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
-	out, err := cmd.Output()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		if ee, ok := err.(*exec.ExitError); ok {
-			return "", fmt.Errorf("git %s: %s", strings.Join(args, " "), strings.TrimSpace(string(ee.Stderr)))
+		return "", err
+	}
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	out, readErr := readBounded(stdout)
+	// Closing the pipe stops a git that still has output, at its next write.
+	// Killing it instead could orphan the real git behind a wrapper script.
+	stdout.Close()
+	err = cmd.Wait()
+	if readErr != nil {
+		return "", readErr
+	}
+	if len(out) > meat.MaxTotalDiffBytes {
+		return out, nil // we cut git off, so its exit status means nothing
+	}
+	if err != nil {
+		if _, ok := err.(*exec.ExitError); ok {
+			return "", fmt.Errorf("git %s: %s", strings.Join(args, " "), strings.TrimSpace(stderr.String()))
 		}
 		return "", err
 	}
-	return string(out), nil
+	return out, nil
 }
 
 // gitRoot returns the repo root, or "" if cwd is not inside a git repo.

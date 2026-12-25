@@ -110,7 +110,7 @@ const noToolCallNudge = "Call preview_plan or submit with a complete remove/repl
 
 // Abridge turns req.UnifiedDiff into a reading diff, using the supplied Model
 // for all generation. A diff that fits one agent run is abridged whole; a
-// larger diff (up to maxTotalDiffBytes) is split at structural boundaries and
+// larger diff (up to MaxTotalDiffBytes) is split at structural boundaries and
 // abridged chunk by chunk, and the per-chunk results are merged.
 func Abridge(ctx context.Context, model Model, req Request) (*Result, error) {
 	if model == nil {
@@ -119,8 +119,8 @@ func Abridge(ctx context.Context, model Model, req Request) (*Result, error) {
 	if strings.TrimSpace(req.UnifiedDiff) == "" {
 		return &Result{Summary: "No changes."}, nil
 	}
-	if len(req.UnifiedDiff) > maxTotalDiffBytes {
-		return nil, fmt.Errorf("meat: diff is %dMB, over the %dMB limit — try a narrower range (a single commit, or per-file with `git diff -- <path> | meat`)", len(req.UnifiedDiff)>>20, maxTotalDiffBytes>>20)
+	if len(req.UnifiedDiff) > MaxTotalDiffBytes {
+		return nil, fmt.Errorf("meat: diff is %dMB, over the %dMB limit — try a narrower range (a single commit, or per-file with `git diff -- <path> | meat`)", len(req.UnifiedDiff)>>20, MaxTotalDiffBytes>>20)
 	}
 	if err := validateSupportedDiff(req.UnifiedDiff); err != nil {
 		return nil, fmt.Errorf("meat: %w", err)

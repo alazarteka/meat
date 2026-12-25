@@ -35,14 +35,15 @@ import (
 	"strings"
 )
 
-// maxTotalDiffBytes bounds the raw diff accepted for chunked abridging.
+// MaxTotalDiffBytes bounds the raw diff accepted for chunked abridging. It is
+// exported so callers can stop reading a diff that Abridge would reject.
 // Chunking makes huge diffs feasible, not free: each chunk is a full agent
 // run, so cost and wall clock grow linearly with size. Past this cap a
 // change should be reviewed in narrower pieces anyway.
-const maxTotalDiffBytes = 4 << 20
+const MaxTotalDiffBytes = 4 << 20
 
 // maxChunks bounds how many chunks one diff may split into. A diff under
-// maxTotalDiffBytes needs roughly maxTotalDiffBytes/maxDiffBytes chunks plus
+// MaxTotalDiffBytes needs roughly MaxTotalDiffBytes/maxDiffBytes chunks plus
 // splitting overhead; far more than that means pathological amplification
 // (e.g. an enormous replicated metadata block leaving almost no body budget
 // per piece), where memory and per-chunk agent runs would grow without

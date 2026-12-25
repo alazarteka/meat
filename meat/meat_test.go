@@ -367,7 +367,7 @@ func TestToolboxGrepAndPathConfinement(t *testing.T) {
 // large diffs feasible, not unbounded.
 func TestAbridge_RejectsOversizeDiff(t *testing.T) {
 	m := &scriptedModel{turns: []*Response{assistant()}}
-	big := "diff --git a/x b/x\n+" + strings.Repeat("x", maxTotalDiffBytes)
+	big := "diff --git a/x b/x\n+" + strings.Repeat("x", MaxTotalDiffBytes)
 	_, err := Abridge(context.Background(), m, Request{UnifiedDiff: big})
 	if err == nil {
 		t.Fatal("want error for oversize diff")

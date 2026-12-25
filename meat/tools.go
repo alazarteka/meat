@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -154,15 +155,21 @@ func (tb *toolbox) readFile(raw json.RawMessage) (string, bool) {
 	if err != nil {
 		return err.Error(), true
 	}
-	data, err := os.ReadFile(abs)
+	f, err := os.Open(abs)
 	if err != nil {
 		return fmt.Sprintf("read %s: %v", in.Path, err), true
 	}
-	text := string(data)
+	defer f.Close()
+	var out toolOutput
 	if in.StartLine > 0 || in.EndLine > 0 {
-		text = sliceLines(text, in.StartLine, in.EndLine)
+		err = sliceLines(&out, f, in.StartLine, in.EndLine)
+	} else {
+		_, err = io.Copy(&out, f)
 	}
-	return truncateForTool(text), false
+	if err != nil {
+		return fmt.Sprintf("read %s: %v", in.Path, err), true
+	}
+	return out.String(), false
 }
 
 type grepInput struct {
@@ -187,8 +194,22 @@ func (tb *toolbox) grep(ctx context.Context, raw json.RawMessage) (string, bool)
 	}
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = tb.root
-	out, err := cmd.Output()
-	if len(out) == 0 {
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Sprintf("git grep: %v", err), true
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Sprintf("git grep: %v", err), true
+	}
+	matches := bufio.NewReader(stdout)
+	_, noMatches := matches.Peek(1)
+	var out toolOutput
+	capLines(&out, matches, 200)
+	// Closing the pipe stops a git that still has matches, at its next write.
+	// Killing it instead could orphan the real git behind a wrapper script.
+	stdout.Close()
+	err = cmd.Wait()
+	if noMatches != nil {
 		if ee, ok := err.(*exec.ExitError); ok && ee.ExitCode() == 1 {
 			return "(no matches)", false
 		}
@@ -197,7 +218,7 @@ func (tb *toolbox) grep(ctx context.Context, raw json.RawMessage) (string, bool)
 		}
 		return "(no matches)", false
 	}
-	return truncateForTool(capLines(string(out), 200)), false
+	return out.String(), false
 }
 
 func requirePlanArrays(remove []lineRange, replace []lineReplacement, fold []lineFold) error {
@@ -312,48 +333,90 @@ func decodeStrict(raw json.RawMessage, dst any) error {
 	return nil
 }
 
-func sliceLines(text string, start, end int) string {
-	lines := strings.Split(text, "\n")
-	if start < 1 {
-		start = 1
-	}
-	if end < 1 || end > len(lines) {
-		end = len(lines)
-	}
-	if start > len(lines) {
-		return ""
-	}
-	var b strings.Builder
-	for i := start; i <= end; i++ {
-		fmt.Fprintf(&b, "%d\t%s\n", i, lines[i-1])
-	}
-	return b.String()
-}
-
-func capLines(s string, max int) string {
-	sc := bufio.NewScanner(strings.NewReader(s))
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	var b strings.Builder
-	n := 0
-	for sc.Scan() {
-		if n >= max {
-			fmt.Fprintf(&b, "... (truncated, more than %d lines)\n", max)
+// sliceLines writes lines start..end of r to w, numbered. It reads no further
+// than end, and never holds a whole line.
+func sliceLines(w io.Writer, r io.Reader, start, end int) error {
+	br := bufio.NewReaderSize(r, 64*1024)
+	var row []byte
+	lineStart := true
+	for n := 1; end < 1 || n <= end; {
+		// A line longer than the buffer arrives in pieces, as ErrBufferFull.
+		piece, err := br.ReadSlice('\n')
+		if err != nil && err != io.EOF && err != bufio.ErrBufferFull {
+			return err
+		}
+		if n >= start {
+			row = row[:0]
+			if lineStart {
+				row = append(strconv.AppendInt(row, int64(n), 10), '\t')
+			}
+			row = append(row, piece...)
+			if err == io.EOF {
+				row = append(row, '\n')
+			}
+			if _, err := w.Write(row); err != nil {
+				return err
+			}
+		}
+		if err == io.EOF {
 			break
 		}
-		b.WriteString(sc.Text())
-		b.WriteByte('\n')
-		n++
+		lineStart = err == nil
+		if lineStart {
+			n++
+		}
 	}
-	return b.String()
+	return nil
+}
+
+// capLines copies at most max lines from r to w and reads little further. A
+// line over 1MB ends the copy.
+func capLines(w io.Writer, r io.Reader, max int) {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for n := 0; sc.Scan(); n++ {
+		if n >= max {
+			fmt.Fprintf(w, "... (truncated, more than %d lines)\n", max)
+			break
+		}
+		w.Write(sc.Bytes())
+		io.WriteString(w, "\n")
+	}
+}
+
+// toolOutput collects a tool result, holding only the part truncateForTool can
+// show and counting the rest.
+type toolOutput struct {
+	head  []byte
+	total int
+}
+
+func (o *toolOutput) Write(p []byte) (int, error) {
+	// One byte past the cap shows truncateHead whether it splits a rune.
+	if room := maxToolOutput + 1 - len(o.head); room > 0 {
+		o.head = append(o.head, p[:min(room, len(p))]...)
+	}
+	o.total += len(p)
+	return len(p), nil
+}
+
+func (o *toolOutput) String() string {
+	return truncateHead(string(o.head), o.total)
 }
 
 func truncateForTool(s string) string {
-	if len(s) <= maxToolOutput {
-		return s
+	return truncateHead(s, len(s))
+}
+
+// truncateHead is truncateForTool for a text of total bytes of which only head,
+// at least its first maxToolOutput+1 bytes, was kept.
+func truncateHead(head string, total int) string {
+	if total <= maxToolOutput {
+		return head
 	}
 	cut := maxToolOutput
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
+	for cut > 0 && !utf8.RuneStart(head[cut]) {
 		cut--
 	}
-	return s[:cut] + fmt.Sprintf("\n... (truncated, %d total bytes)", len(s))
+	return head[:cut] + fmt.Sprintf("\n... (truncated, %d total bytes)", total)
 }
