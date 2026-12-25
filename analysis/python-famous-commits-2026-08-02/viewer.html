@@ -163,15 +163,15 @@ const projects = {
 let current = "django";
 const $ = s => document.querySelector(s);
 const fallbackPaths = {
-  "django-original.diff":"../../meat/testdata/python/django-526b1b414d8e.diff",
+  "django-original.diff":"../../blood/testdata/python/django-526b1b414d8e.diff",
   "django-live.diff":"django.live.diff",
-  "django-golden.diff":"../../meat/testdata/python/django-526b1b414d8e.golden.diff",
-  "flask-original.diff":"../../meat/testdata/python/flask-c17f37939073.diff",
+  "django-golden.diff":"../../blood/testdata/python/django-526b1b414d8e.golden.diff",
+  "flask-original.diff":"../../blood/testdata/python/flask-c17f37939073.diff",
   "flask-live.diff":"flask.live.diff",
-  "flask-golden.diff":"../../meat/testdata/python/flask-c17f37939073.golden.diff",
-  "pytest-original.diff":"../../meat/testdata/python/pytest-b4e846616cbb.diff",
+  "flask-golden.diff":"../../blood/testdata/python/flask-c17f37939073.golden.diff",
+  "pytest-original.diff":"../../blood/testdata/python/pytest-b4e846616cbb.diff",
   "pytest-live.diff":"pytest.live.diff",
-  "pytest-golden.diff":"../../meat/testdata/python/pytest-b4e846616cbb.golden.diff"
+  "pytest-golden.diff":"../../blood/testdata/python/pytest-b4e846616cbb.golden.diff"
 };
 const bundledFiles = window.__FILES__ || {};
 const file = name => bundledFiles[name] || `Missing diff: ${name}\n`;

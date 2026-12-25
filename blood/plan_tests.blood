@@ -5,32 +5,34 @@ test "source projections" {
     assert !projection("if !allowed","if allowed")
     assert !projection("x","....")
     assert !projection("user","user...")
+    assert projection(".sshKeyID","...") && projection("new","n...") && projection("a long call","a … call")
+    assert !projection("safe()","dangerousCall()") && !projection("xy","...…") && !projection("same","same")
 }
 
 test "golden django-526b1b414d8e" {
     provide { std.sys.Host } {
-        let plan = std.json.decode<Plan>(std.sys.Fs.read_text("../meat/testdata/python/django-526b1b414d8e.plan.json")?)?
-        let result = apply(std.sys.Fs.read_text("../meat/testdata/python/django-526b1b414d8e.diff")?,plan)
+        let plan = std.json.decode<Plan>(std.sys.Fs.read_text("testdata/python/django-526b1b414d8e.plan.json")?)?
+        let result = apply(std.sys.Fs.read_text("testdata/python/django-526b1b414d8e.diff")?,plan)
         if result.error != "" { std.sys.Stdio.eprintln(result.error) }
-        assert result.text == std.sys.Fs.read_text("../meat/testdata/python/django-526b1b414d8e.golden.diff")?
+        assert result.text == std.sys.Fs.read_text("testdata/python/django-526b1b414d8e.golden.diff")?
     }
 }
 
 test "golden flask-c17f37939073" {
     provide { std.sys.Host } {
-        let plan = std.json.decode<Plan>(std.sys.Fs.read_text("../meat/testdata/python/flask-c17f37939073.plan.json")?)?
-        let result = apply(std.sys.Fs.read_text("../meat/testdata/python/flask-c17f37939073.diff")?,plan)
+        let plan = std.json.decode<Plan>(std.sys.Fs.read_text("testdata/python/flask-c17f37939073.plan.json")?)?
+        let result = apply(std.sys.Fs.read_text("testdata/python/flask-c17f37939073.diff")?,plan)
         if result.error != "" { std.sys.Stdio.eprintln(result.error) }
-        assert result.text == std.sys.Fs.read_text("../meat/testdata/python/flask-c17f37939073.golden.diff")?
+        assert result.text == std.sys.Fs.read_text("testdata/python/flask-c17f37939073.golden.diff")?
     }
 }
 
 test "golden pytest-b4e846616cbb" {
     provide { std.sys.Host } {
-        let plan = std.json.decode<Plan>(std.sys.Fs.read_text("../meat/testdata/python/pytest-b4e846616cbb.plan.json")?)?
-        let result = apply(std.sys.Fs.read_text("../meat/testdata/python/pytest-b4e846616cbb.diff")?,plan)
+        let plan = std.json.decode<Plan>(std.sys.Fs.read_text("testdata/python/pytest-b4e846616cbb.plan.json")?)?
+        let result = apply(std.sys.Fs.read_text("testdata/python/pytest-b4e846616cbb.diff")?,plan)
         if result.error != "" { std.sys.Stdio.eprintln(result.error) }
-        assert result.text == std.sys.Fs.read_text("../meat/testdata/python/pytest-b4e846616cbb.golden.diff")?
+        assert result.text == std.sys.Fs.read_text("testdata/python/pytest-b4e846616cbb.golden.diff")?
     }
 }
 
@@ -54,4 +56,37 @@ test "a fold that starts on a comment keeps its function body" {
     assert python_plan("+def f(a):\n+# why\n+# more\n+# still\n+    return a\n",fold) == ""
     let removed = Plan { remove:[Span { start_line:6,end_line:8 }],fold:[],replace:[] }
     assert python_plan("+def f(a):\n+    # why\n+    y = a\n+    return y\n",removed).contains("empty Python suite")
+}
+
+// Blood counts from the edits, Go matched the two texts. They must say the same.
+test "recorded counts of what was kept" {
+    provide { std.sys.Host } {
+        let seen: u64 = 0
+        let failures: u64 = 0
+        for line in std.sys.Fs.read_text("testdata/upstream.jsonl")?.lines() {
+            let c = std.json.Cursor.new(line)
+            if !c.field("accepted")?.as_bool()? { continue }
+            seen += 1
+            let got = manifest(apply(c.field("diff")?.as_str()?,parse_plan(raw(c.field("plan")?)).plan))
+            if got != field(c,"elision") {
+                std.sys.Stdio.eprintln("${field(c,"test")}\n  want ${field(c,"elision")}\n  got  $got")
+                failures += 1
+            }
+        }
+        assert seen == 97
+        assert failures == 0
+    }
+}
+
+test "recorded moves" {
+    provide { std.sys.Host } {
+        let lines = std.sys.Fs.read_text("testdata/moves.jsonl")?.lines()
+        assert lines.len() == 12
+        for line in lines {
+            let c = std.json.Cursor.new(line)
+            let pairs: Vec<str> = []
+            for m in moved_blocks(c.field("diff")?.as_str()?) { pairs.push("[${m.minus+1},${m.plus+1},${m.size}]") }
+            assert "[${std.text.join(pairs,",")}]" == raw(c.field("moves")?)
+        }
+    }
 }

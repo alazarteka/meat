@@ -15,3 +15,4 @@ test: check build
 	python3 tests/cache.py
 	python3 tests/agent.py
 	python3 tests/cli.py
+	python3 tests/live.py

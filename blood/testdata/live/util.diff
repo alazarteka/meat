@@ -1,0 +1,17 @@
+diff --git a/util.go b/util.go
+--- a/util.go
++++ b/util.go
+@@ -1,9 +1,12 @@
+ package util
+ 
+ import (
+     "fmt"
++	"sort"
++	"strings"
+ )
+ 
+ func Join(parts []string) string {
+-	return fmt.Sprint(parts)
++	sort.Strings(parts)
++	return fmt.Sprintf("%s", strings.Join(parts, ","))
+ }

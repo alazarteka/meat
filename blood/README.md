@@ -1,10 +1,10 @@
 # meat in Blood
 
-A native Blood port of [alazarteka/meat](https://github.com/alazarteka/meat/tree/f39f41dfe7b5b37a12b35fdfbaecc7e779855bd3) for reading Git diffs. The model selects original lines to hide, fold or shorten. Blood validates the edits and renders the result. An abridged diff can omit important behavior and has stale hunk counts. Keep the full diff available during review.
+A CLI for reading Git diffs. It began as a port of the [Go version](https://github.com/alazarteka/meat/tree/f39f41dfe7b5b37a12b35fdfbaecc7e779855bd3), which it has replaced. The model selects original lines to hide, fold or shorten. Blood validates the edits and renders the result. An abridged diff can omit important behavior and has stale hunk counts. Keep the full diff available during review.
 
-## Build on Linux
+## Build on macOS or Linux
 
-Install [Blood 0.0.22](https://github.com/anomalyco/blood#get-started), Clang 16 or newer, Make, Git and libcurl development headers (7.85+). On Debian, the libcurl package is `libcurl4-openssl-dev`. Online requests load the system `libcurl.so.4`. Optional exe.dev gateway discovery also uses the curl CLI.
+Install [Blood 0.0.22](https://github.com/anomalyco/blood#get-started), Clang 16 or newer, Make, Git and libcurl development headers (7.85+). On Debian, the libcurl package is `libcurl4-openssl-dev`. macOS already has libcurl. Online requests load the system copy. Optional exe.dev gateway discovery also uses the curl CLI.
 
 From the repository root, build the CLI and try the recorded Flask plan offline.
 
@@ -12,7 +12,7 @@ From the repository root, build the CLI and try the recorded Flask plan offline.
 cd blood
 make build
 export PATH="$PWD/bin:$PATH"
-fixture=../meat/testdata/python/flask-c17f37939073
+fixture=testdata/python/flask-c17f37939073
 meat -plan "$fixture.plan.json" < "$fixture.diff"
 ```
 
@@ -35,13 +35,15 @@ For a development workflow, run `meat -staged` before committing and `git diff -
 
 Run `make test` from this directory with Python 3 installed. The target checks and lints the Blood package, builds the CLI, runs native tests and exercises the executable against the regression corpus and simulated providers.
 
-The test server listens on loopback with dummy keys. It exercises OpenAI Responses events and Anthropic Messages, read-only context, plan correction, previews, caching, Git sources and large-diff reassembly. The Blood tests include the original Django, Flask and pytest snapshots in `../meat/testdata/python`. No Go compiler or upstream executable is used.
+The test server listens on loopback with dummy keys. It exercises OpenAI Responses events and Anthropic Messages, read-only context, plan correction, previews, caching, Git sources and large-diff reassembly. The Blood tests include the original Django, Flask and pytest snapshots in `testdata/python`. No Go compiler is needed.
 
 ## Regression contract
 
-`testdata/upstream.jsonl` contains 179 distinct original diff and edit plan pairs captured from the pinned Go tests. Each line includes the Go test name, acceptance decision and expected reading diff. The fixture checksum is `ec7e45460c20c6685182a37f722fed35e741e2bcfc49d701e63117962ddf0131`. The suite checks 97 exact outputs and 82 rejections. It intentionally ignores the wording of error messages. 95 of the lines also hold the feedback that Go gave the model, and `testdata/prompts.jsonl` holds its prompts. Blood sends the same text.
+`testdata/upstream.jsonl` contains 179 distinct original diff and edit plan pairs captured from the pinned Go tests. Each line includes the Go test name, acceptance decision and expected reading diff. The fixture checksum is `6e8c152ddea50f45c1ea4170e43146ad025a01d68b1a8ea3fc02b7babf2fac19`. The suite checks 97 exact outputs and 82 rejections. It intentionally ignores the wording of error messages. 95 of the lines also hold the feedback that Go gave the model, and `testdata/prompts.jsonl` holds its prompts. Blood sends the same text. Each accepted line has Go's count of what was kept, and `testdata/moves.jsonl` holds the moved blocks it found.
 
 `blood test --release` includes an in-process replay of all 179 cases. `python3 tests/regression.py` runs one process per case with named failures. Use `python3 tests/regression.py -k test_017` for a single case or set `MEAT_BINARY` to test another build. Neither suite needs provider access. The tests exclude calls where the Go splitter supplies externally computed move coordinates.
+
+`python3 tests/live.py` states what a review of seven diffs must keep and hide. By default it only checks that the reviewed plans satisfy that. With `MEAT_E2E=1` it asks the configured model for real, which costs money and can vary from run to run.
 
 The 0.2.0 release changes the cache version so results made before the validator fixes are recomputed. Library callers using `abridge_with_model` also need to provide the `Http` service, as in `main.blood`.
 
@@ -51,9 +53,9 @@ The 0.2.0 release changes the cache version so results made before the validator
 
 - `-model` overrides `MEAT_MODEL`. The upstream default is `gpt-5.6-sol`. Choose a model available to your account. IDs beginning with `claude-` or `anthropic/claude-` use Anthropic. Others use OpenAI Responses.
 - Set `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` through your environment. Optional `OPENAI_BASE_URL` and `ANTHROPIC_BASE_URL` point at a trusted provider or compatible gateway. On exe.dev the CLI checks for an attached gateway when no provider settings exist.
-- Online review sends the diff and potentially additional repository text from `read_file` and `grep` to the provider. Only use trusted repositories and approved endpoints. Even piped input can use repository context when run inside a checkout. The Linux transport uses libcurl in-process with TLS verification enabled. Request bodies stay in memory. Each provider response is capped at 4 MiB.
-- Results contain source code. The default cache is `~/.meat`. Set `MEAT_CACHE=''` to disable it or `-no-cache` to refresh. The Blood port has a separate cache identity from the Go implementation. Commit ids, dates and blob ids are not part of that identity, so a rebase or amend that leaves the change and message identical stays cached and shows the current ids. The code around the change may have moved on since; `-no-cache` judges it afresh.
-- `-plan FILE` is a local extension. Supply JSON with `remove`, `fold` and `replace` arrays and an optional `summary`. Coordinates are one-based and inclusive. See the fixtures for examples.
+- Online review sends the diff and potentially additional repository text from `read_file` and `grep` to the provider. Only use trusted repositories and approved endpoints. Even piped input can use repository context when run inside a checkout. The transport uses libcurl in-process with TLS verification enabled. Request bodies stay in memory. Each provider response is capped at 4 MiB.
+- Results contain source code. The default cache is `~/.meat`. Set `MEAT_CACHE=''` to disable it or `-no-cache` to refresh. Results cached by the Go version are not reused. Commit ids, dates and blob ids are not part of that identity, so a rebase or amend that leaves the change and message identical stays cached and shows the current ids. The code around the change may have moved on since; `-no-cache` judges it afresh.
+- `-plan FILE` applies a plan without a model. Supply JSON with `remove`, `fold` and `replace` arrays and an optional `summary`. Coordinates are one-based and inclusive. See the fixtures for examples.
 
 ## Implementation
 
@@ -72,6 +74,6 @@ The 0.2.0 release changes the cache version so results made before the validator
 
 ## Compatibility limits
 
-Blood is pre-alpha. This port was tested against local provider simulations. Live provider access, exe.dev discovery and every Git pager configuration remain unverified. The port uses its own parsers and validation messages. Edge cases in nested Python, embedded imports and mixed line endings can differ from Go. Oversized inputs are limited to 4 MiB and 32 chunks. The public Blood API takes a model identifier rather than implementing Go's arbitrary model interface.
+Blood is pre-alpha. This port was tested against local provider simulations. Live provider access, exe.dev discovery and every Git pager configuration remain unverified. The port uses its own parsers and validation messages. Edge cases in nested Python, embedded imports and mixed line endings can differ from the Go version. Oversized inputs are limited to 4 MiB and 32 chunks. The public API takes a model identifier, not a model of your own as the Go library did.
 
-Ported from Bold Software's Apache-2.0 project. Original prompt text, test cases and fixtures are included under the upstream terms. See [LICENSE](../LICENSE) and the [fixture notes](../meat/testdata/python/README.md).
+Ported from Bold Software's Apache-2.0 project. Original prompt text, test cases and fixtures are included under the upstream terms. See [LICENSE](../LICENSE) and the [fixture notes](testdata/python/README.md).

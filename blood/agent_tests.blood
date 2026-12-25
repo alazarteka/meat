@@ -143,3 +143,9 @@ test "repository tools" {
         assert result.is_ok()
     }
 }
+
+test "progress names the lookup" {
+    assert doing("read_file","{\"path\":\"cmd/a.go\"}") == "read_file cmd/a.go"
+    assert doing("grep","{\"pattern\":\"func Foo\"}") == "grep \"func Foo\""
+    assert doing("preview_plan","{}") == "previewing" && doing("submit","{}") == "submitting"
+}

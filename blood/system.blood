@@ -82,6 +82,22 @@ test "gateway discovery" {
     assert gateway_url("",false) == ""
 }
 
+priv fn endpoint(base: str,anth: bool) -> str {
+    let url = base.clone()
+    while url.ends_with("/") { url = url[0..url.len()-1].clone() }
+    if url == "" { return url }
+    if !url.ends_with("/v1") { url.push("/v1") }
+    url.push(if anth { "/messages" } else { "/responses" })
+    url
+}
+
+test "provider addresses" {
+    assert endpoint("https://api.openai.com",false) == "https://api.openai.com/v1/responses"
+    assert endpoint("https://proxy.example/v1/",false) == "https://proxy.example/v1/responses"
+    assert endpoint("https://api.anthropic.com",true) == "https://api.anthropic.com/v1/messages"
+    assert endpoint("",true) == ""
+}
+
 priv struct Provider { url: str, anth: bool, key: str, auth: str, model: str }
 
 priv fn provider(model: str) -> Provider needs { std.sys.Env,std.sys.Process,std.sys.Fs } {
@@ -91,11 +107,7 @@ priv fn provider(model: str) -> Provider needs { std.sys.Env,std.sys.Process,std
     let base = env("${prefix}_BASE_URL")
     if base == "" && env(key) == "" { base = gateway(anth) }
     if base == "" && env(key) != "" { base = if anth { "https://api.anthropic.com" } else { "https://api.openai.com" } }
-    while base.ends_with("/") { base = base[0..base.len()-1].clone() }
-    if base != "" {
-        if !base.ends_with("/v1") { base.push("/v1") }
-        base.push(if anth { "/messages" } else { "/responses" })
-    }
+    base = endpoint(base,anth)
     let secret = env(key)
     let auth = if secret == "" { "" } else if anth { "x-api-key: $secret" } else { "Authorization: Bearer $secret" }
     Provider { url: move base, anth: anth, key: move key, auth: move auth, model: model.replace("anthropic/","") }
