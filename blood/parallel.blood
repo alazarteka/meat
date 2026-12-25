@@ -95,6 +95,7 @@ priv fn compete(p: Provider,root: str,piece: Piece,interactive: bool,gate: std.s
     let start = std.sys.Clock.now()
     let a = ask(p,root,piece,interactive,gate)
     if a.reading.error != "" {
+        a.halted = stopped(gate)
         a.again = gate.with { mut g =>
             if !(a.late && contended(g,start)) { g.stop = true }
             if !g.answered { g.drain = true }

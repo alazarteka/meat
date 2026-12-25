@@ -13,3 +13,4 @@ test: check build
 	python3 tests/regression.py
 	python3 tests/integration.py
 	python3 tests/cache.py
+	python3 tests/agent.py

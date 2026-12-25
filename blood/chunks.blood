@@ -35,7 +35,7 @@ priv fn abridge(p: Provider,root: str,diff: str,interactive: bool) -> Answer nee
             answers[i].input += input
             answers[i].output += output
         }
-        if answers[i].reading.error != "" {
+        if answers[i].reading.error != "" && !answers[i].halted {
             answers[i].reading.error = "chunk ${i+1}/${parts.len()}: ${answers[i].reading.error}"
             return answers[i].clone()
         }

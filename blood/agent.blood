@@ -35,30 +35,89 @@ priv fn request(p: Provider,history: Vec<str>,tools: bool) -> str {
     base
 }
 
-priv fn unpack(reply: str) -> str {
-    if reply.trim().starts_with("{") { return reply.clone() }
+// A provider's answer: the JSON object of the response, or what went wrong.
+priv struct Decoded { body: str = "", error: str = "" }
+
+priv fn unpack(reply: str) -> Decoded {
+    if reply.trim().starts_with("{") { return checked(reply) }
     let items: Vec<str> = []
     for line in reply.lines() {
         if !line.starts_with("data:") { continue }
         let c = std.json.Cursor.new(line[5..line.len()])
         let kind = field(c,"type")
-        if kind == "response.output_item.done" { items.push(raw(c.field("item") ?? return "")) }
-        if kind == "response.completed" {
-            let response = c.field("response") ?? return ""
+        if kind == "response.output_item.done" { items.push(raw(c.field("item") ?? return Decoded { error:"unreadable stream event" })) }
+        if kind == "error" { return Decoded { error:"stream error ${field(c,"code")}: ${field(c,"message")}" } }
+        if kind == "response.completed" || kind == "response.incomplete" || kind == "response.failed" {
+            let response = c.field("response") ?? return Decoded { error:"unreadable stream event" }
             let body = raw(response)
-            if !items.is_empty() && (try (response.field("output") ?? response).index(0)).is_err() {
+            let done = checked(body)
+            if done.error == "" && !items.is_empty() && (try (response.field("output") ?? response).index(0)).is_err() {
                 let usage = raw(response.field("usage") ?? response)
-                return "{\"output\":[${std.text.join(items,",")}],\"usage\":$usage}"
+                return Decoded { body:"{\"output\":[${std.text.join(items,",")}],\"usage\":$usage}" }
             }
-            return body
+            return done
         }
+    }
+    Decoded { error:"stream ended without a final response event" }
+}
+
+// A reply that was cut short may hold half a plan, so it is an error too.
+priv fn checked(body: str) -> Decoded {
+    let c = std.json.Cursor.new(body)
+    if (try c.field("error")) is .Ok(e) {
+        if (try e.as_null()).is_err() {
+            let code = field(e,"code")
+            return Decoded { error:"${if code == "" { field(e,"type") } else { code }}: ${field(e,"message")}" }
+        }
+    }
+    if field(c,"stop_reason") == "max_tokens" { return Decoded { error:"response truncated at max_tokens (16384), the diff may be too large to abridge in one pass" } }
+    let status = field(c,"status")
+    if status == "incomplete" {
+        let reason = if (try c.field("incomplete_details")) is .Ok(d) { field(d,"reason") } else { "" }
+        return Decoded { error:"response incomplete (${if reason == "" { "unknown" } else { reason }}), max_output_tokens is 32768" }
+    }
+    if status != "" && status != "completed" { return Decoded { error:"response ended with status \"$status\"" } }
+    if (try c.field("output")).is_err() && (try c.field("content")).is_err() { return Decoded { error:"unreadable response" } }
+    Decoded { body:body.clone() }
+}
+
+// The first field that a tool's schema doesn't have.
+priv fn unknown_field(object: std.json.Cursor,known: str) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(object.raw()?)
+    while true {
+        let .Some(f) = c.next_field()? else { break }
+        let name = std.json.decode<str>(std.text.from_utf8_slice(f.key_raw) ?? "\"\"") ?? std.text.from_utf8_slice(f.key_raw) ?? ""
+        if !known.split(" ").contains(name) { return name }
     }
     ""
 }
 
-priv fn parse_plan(input: str) -> Plan fails { std.json.Bad } {
+priv struct Parsed { plan: Plan = Plan { remove:[],replace:[],fold:[] }, error: str = "" }
+
+priv fn parse_plan(input: str) -> Parsed {
     let c = std.json.Cursor.new(input)
-    Plan { remove: c.field("remove")?.decode<Vec<Span>>()?, replace: c.field("replace")?.decode<Vec<Edit>>()?, fold: c.field("fold")?.decode<Vec<Span>>()? }
+    let parsed = Parsed {}
+    let known = "remove replace fold summary"
+    let extra = unknown_field(c,known) ?? return Parsed { error:"not a JSON object" }
+    if extra != "" { return Parsed { error:"unknown field \"$extra\"" } }
+    for name in ["remove","replace","fold"] {
+        let list = c.field(name) ?? return Parsed { error:"remove, replace, and fold must all be JSON arrays (use [] when empty)" }
+        if !raw(list).starts_with("[") { return Parsed { error:"remove, replace, and fold must all be JSON arrays (use [] when empty)" } }
+        let fields = if name == "replace" { "line old new" } else { "start_line end_line" }
+        let i: u64 = 0
+        while true {
+            let .Some(item) = list.next_elem() ?? return Parsed { error:"$name[$i] is not valid JSON" } else { break }
+            let odd = unknown_field(item,fields) ?? return Parsed { error:"$name[$i] must be an object" }
+            if odd != "" { return Parsed { error:"$name[$i] has unknown field \"$odd\"" } }
+            if name == "replace" { parsed.plan.replace.push(item.decode<Edit>() ?? return Parsed { error:"replace[$i] needs a line number, old and new" }) }
+            else {
+                let span = item.decode<Span>() ?? return Parsed { error:"$name[$i] needs positive start_line and end_line numbers" }
+                if name == "remove" { parsed.plan.remove.push(span) } else { parsed.plan.fold.push(span) }
+            }
+            i += 1
+        }
+    }
+    parsed
 }
 
 priv fn high(r: Reading) -> bool {
@@ -67,26 +126,54 @@ priv fn high(r: Reading) -> bool {
 
 priv struct Answer {
     reading: Reading = Reading {}, summary: str = "", input: u64 = 0, output: u64 = 0,
-    late: bool = false, again: bool = false // failed on time or retries, and is owed a run by itself
+    late: bool = false, again: bool = false, // failed on time or retries, and is owed a run by itself
+    halted: bool = false // stopped because another chunk failed
 }
 
 priv struct Invocation { name: str, input: str }
 
-priv fn handle(mut best: Answer,root: str,piece: Piece,call: Invocation) -> str needs { std.sys.Process,std.sys.Fs } {
+// What a tool says back to the model.
+priv struct Outcome { text: str, failed: bool = false }
+
+priv fn feedback(r: Reading,pairs: Vec<Pair>) -> str {
+    let out = "Valid source-derived plan.\nRetention: ${r.kept}/${r.raw} visible changed rows (${if r.raw == 0 { 0 } else { r.kept*100/r.raw }}%); ${r.removed} removed, ${r.folded} hidden by ${r.folds} folds"
+    if r.files > 0 { out.push("; files ${r.visible}/${r.files}") }
+    out.push(".\n")
+    if !pairs.is_empty() { out.push("Moves: ${pairs.len()} exact cross-hunk/cross-file span(s) treated symmetrically (${move_hints(pairs)}).\n") }
+    out.push(if high(r) { feedback_high() } else { "Pressure: acceptable. Preserve uncertain behavior.\n" })
+    out.push("Preview (revised plans still use ORIGINAL line coordinates):\n")
+    out.push(r.text)
+    out
+}
+
+priv fn summary_issue(s: str) -> str {
+    if s.trim() == "" { return "summary must not be empty" }
+    if s.len() > 500 { return "summary is ${s.len()} bytes, over the 500-byte limit" }
+    if !single_line(s) { return "summary must be a single printable line" }
+    ""
+}
+
+// accepted is whether this turn already submitted a plan.
+priv fn handle(mut best: Answer,mut accepted: bool,root: str,piece: Piece,call: Invocation) -> Outcome needs { std.sys.Process,std.sys.Fs } {
     let name = call.name
-    let input = call.input
-    if name != "submit" && name != "preview_plan" { return inspect_repo(root,name,input) }
-    let plan = parse_plan(input) ?? return "invalid plan, include remove, replace and fold arrays"
-    let r = apply_with(piece.data,plan,piece.moves)
-    if r.error != "" { return "invalid plan: ${r.error}" }
-    if name == "submit" {
-        let summary = field(std.json.Cursor.new(input),"summary")
-        if summary.trim() == "" || summary.len() > 500 || !single_line(summary) { return "invalid summary" }
-        best.summary = summary.clone()
-        best.reading = r.clone()
+    if name == "read_file" || name == "grep" { return inspect_repo(root,name,call.input) }
+    if name != "submit" && name != "preview_plan" { return Outcome { text:"unknown tool \"$name\"",failed:true } }
+    if name == "submit" && accepted { return Outcome { text:"a submission has already been accepted",failed:true } }
+    let parsed = parse_plan(call.input)
+    if parsed.error != "" { return Outcome { text:clip("invalid input: ${parsed.error}"),failed:true } }
+    let r = apply_with(piece.data,parsed.plan,piece.moves)
+    let summary = if name == "submit" { field(std.json.Cursor.new(call.input),"summary") } else { "" }
+    let issue = if name == "submit" { summary_issue(summary) } else { "" }
+    if r.error != "" || issue != "" {
+        return Outcome { text:clip("invalid edit plan: $issue${if r.error != "" && issue != "" { "\n" } else { "" }}${r.error}"),failed:true }
     }
-    let pressure = if high(r) { "High retention. Reconsider repetition and boilerplate once. Preserve uncertain behavior." } else { "Acceptable. Preserve uncertain behavior." }
-    clip("Valid source-derived plan.\nRetention: ${r.kept}/${r.raw} visible changed rows, ${r.folds} folds, ${r.visible}/${r.files} files.\n$pressure\n${r.text}")
+    let text = clip(feedback(r,piece.moves))
+    if name == "submit" {
+        best.summary = summary.clone()
+        best.reading = move r
+        accepted = true
+    }
+    Outcome { text:move text }
 }
 
 priv fn user_message(s: str) -> str { "{\"role\":\"user\",\"content\":${quote(s)}}" }
@@ -96,16 +183,17 @@ priv fn ask(p: Provider,root: str,piece: Piece,interactive: bool,gate: std.sync.
     let response_buf = std.bytes.Bytes.new()
     let best = Answer {}
     let deadline = std.sys.Clock.now()+240000000000
+    let problem = "the model did not submit a valid plan within 24 turns"
     for turn in 0..24 {
         let now = std.sys.Clock.now()
-        if now >= deadline { best.late = true; break }
+        if now >= deadline { best.late = true; problem = "the model did not submit a valid plan within 4 minutes"; break }
         if interactive { std.sys.Stdio.eprintln("meat: ${p.model}, turn ${turn+1}") }
         let response = call(p,request(p,history,root != ""),mut deadline,gate,mut response_buf)
         best.late = response.late
+        if response.text == "" { problem = "provider request failed: ${response.error}"; break }
         let reply = unpack(response.text)
-        if reply == "" { break }
-        let c = std.json.Cursor.new(reply)
-        if field(c,"stop_reason") == "max_tokens" || field(c,"status") == "incomplete" { break }
+        if reply.error != "" { problem = "provider request failed: ${reply.error}"; break }
+        let c = std.json.Cursor.new(reply.body)
         if (try c.field("usage")) is .Ok(u) {
             best.input += u.u64_or("input_tokens",0) ?? 0
             best.output += u.u64_or("output_tokens",0) ?? 0
@@ -113,7 +201,9 @@ priv fn ask(p: Provider,root: str,piece: Piece,interactive: bool,gate: std.sync.
         let items = c.field(if p.anth { "content" } else { "output" }) ?? break
         if p.anth { history.push("{\"role\":\"assistant\",\"content\":${raw(items)}}") }
         let replies: Vec<str> = []
+        // A draft that keeps a lot gets one more try, and stands if that fails.
         let refining = best.summary != ""
+        let accepted = false
         while true {
             let .Some(item) = items.next_elem() ?? .None else { break }
             let kind = field(item,"type")
@@ -121,22 +211,16 @@ priv fn ask(p: Provider,root: str,piece: Piece,interactive: bool,gate: std.sync.
             if kind != "function_call" && kind != "tool_use" { continue }
             let id = quote(field(item,if p.anth { "id" } else { "call_id" }))
             let args = if p.anth { raw(item.field("input") ?? break) } else { field(item,"arguments") }
-            let result = quote(handle(mut best,root,piece,Invocation {name:field(item,"name"),input:move args}))
-            if p.anth { replies.push("{\"type\":\"tool_result\",\"tool_use_id\":$id,\"content\":$result}") }
+            let outcome = handle(mut best,mut accepted,root,piece,Invocation {name:field(item,"name"),input:move args})
+            let result = quote(outcome.text)
+            if p.anth { replies.push("{\"type\":\"tool_result\",\"tool_use_id\":$id,\"content\":$result${if outcome.failed { ",\"is_error\":true" } else { "" }}}") }
             else { replies.push("{\"type\":\"function_call_output\",\"call_id\":$id,\"output\":$result}") }
         }
-        if refining || (best.summary != "" && !high(best.reading)) { return best }
+        if accepted && (refining || !high(best.reading)) { return best }
         if replies.is_empty() { history.push(user_message(no_tool_call_nudge())) }
         else if p.anth { history.push("{\"role\":\"user\",\"content\":[${std.text.join(replies,",")}]}" ) }
         else { for msg in replies { history.push(msg.clone()) } }
     }
-    if best.summary == "" { best.reading.error = "provider request failed or no valid submission before limit" }
+    if best.summary == "" { best.reading.error = move problem }
     best
-}
-
-test "provider round trip parsing" {
-    let reply = unpack("data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n")
-    assert reply == "{\"output\":[]}"
-    let p = parse_plan("{\"remove\":[],\"replace\":[],\"fold\":[],\"summary\":\"ok\"}")?
-    assert p.fold.is_empty()
 }

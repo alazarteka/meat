@@ -109,7 +109,9 @@ priv fn run_cli() -> u8 needs { Http, std.sys.Stdio,std.sys.Env,std.sys.Process,
     let best = Answer {}
     if plan_path != "" {
         let data = std.sys.Fs.read_text(plan_path) ?? return fail_cli("cannot read plan")
-        best.reading = apply(diff,parse_plan(data) ?? return fail_cli("invalid JSON plan"))
+        let parsed = parse_plan(data)
+        if parsed.error != "" { return fail_cli("invalid plan: ${parsed.error}") }
+        best.reading = apply(diff,parsed.plan)
         best.summary = std.json.Cursor.new(data).str_or("summary","Offline plan") ?? "Offline plan"
     } else {
         let home = env("HOME")
@@ -117,7 +119,7 @@ priv fn run_cli() -> u8 needs { Http, std.sys.Stdio,std.sys.Env,std.sys.Process,
         let path = ""
         let source = Masked {}
         if dir != "" {
-            let protocol = "blood-v6${rubric()}${openai_tools()}${claude_tools()}${prompt("",[],true)}${prompt("",[],false)}${user_prompt_moves()}${no_tool_call_nudge()}"
+            let protocol = "blood-v7${rubric()}${openai_tools()}${claude_tools()}${prompt("",[],true)}${prompt("",[],false)}${user_prompt_moves()}${no_tool_call_nudge()}"
             source = mask_volatile("$protocol\n$model\n",diff)
             let key = std.enc.hex_32(std.crypto.sha256(source.text))
             path = "$dir/$key.json"

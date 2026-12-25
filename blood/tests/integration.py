@@ -38,6 +38,7 @@ class Mock(BaseHTTPRequestHandler):
         if failure:
             self.send_response(failure)
             self.end_headers()
+            self.wfile.write(b'{"error": "no access for demo"}')
             return
         calls.append(body)
         anth = self.path == "/v1/messages"
@@ -52,7 +53,8 @@ class Mock(BaseHTTPRequestHandler):
         if step == 1:
             assert "limit = 2" in str(history[-1]), history[-1]
         if step == 2:
-            assert "invalid" in str(history[-1])
+            assert "invalid edit plan: remove[0]" in str(history[-1])
+            assert not anth or history[-1]["content"][0]["is_error"] is True
         if step == 3:
             assert "Retention" in str(history[-1])
         name, args = [
@@ -207,7 +209,7 @@ def chunk_tests():
         return 401
 
     done, seconds, s = chunk_run(refused)
-    assert done.returncode == 1 and "provider request failed" in done.stderr
+    assert done.returncode == 1 and "chunk 2/4: provider request" in done.stderr
     assert seconds < 5 and len(s.seen) == 4, (seconds, s.seen)
     print("Concurrent chunks OK")
 
@@ -317,7 +319,19 @@ with tempfile.TemporaryDirectory() as wd, HTTPServer(("127.0.0.1", 0), Mock) as 
             timeout=10,
         )
         assert bad.returncode == 1 and not calls and not server.failures
+        assert b"provider request failed: openai API 401: " in bad.stderr, bad.stderr
         assert b"demo" not in bad.stderr
+    server.failures = [500] * 4
+    bad = subprocess.run(
+        [binary, "-json", "-model", "claude-test", "-no-cache", "HEAD"],
+        check=False,
+        cwd=wd,
+        env=env,
+        capture_output=True,
+        timeout=20,
+    )
+    assert b"after 4 attempts: anthropic API 500: " in bad.stderr, bad.stderr
+    assert bad.returncode == 1 and not server.failures
     print("Transient retry and permanent failure OK")
     server.shutdown()
 chunk_tests()

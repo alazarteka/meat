@@ -39,7 +39,7 @@ The test server listens on loopback with dummy keys. It exercises OpenAI Respons
 
 ## Regression contract
 
-`testdata/upstream.jsonl` contains 179 distinct original diff and edit plan pairs captured from the pinned Go tests. Each line includes the Go test name, acceptance decision and expected reading diff. The fixture checksum is `3294b550389c08c079407aa077f20ddddac5147a62c1e1461a5c1afa4d1143b8`. The suite checks 97 exact outputs and 82 rejections. It intentionally ignores the wording of error messages.
+`testdata/upstream.jsonl` contains 179 distinct original diff and edit plan pairs captured from the pinned Go tests. Each line includes the Go test name, acceptance decision and expected reading diff. The fixture checksum is `ec7e45460c20c6685182a37f722fed35e741e2bcfc49d701e63117962ddf0131`. The suite checks 97 exact outputs and 82 rejections. It intentionally ignores the wording of error messages. 95 of the lines also hold the feedback that Go gave the model, and `testdata/prompts.jsonl` holds its prompts. Blood sends the same text.
 
 `blood test --release` includes an in-process replay of all 179 cases. `python3 tests/regression.py` runs one process per case with named failures. Use `python3 tests/regression.py -k test_017` for a single case or set `MEAT_BINARY` to test another build. Neither suite needs provider access. The tests exclude calls where the Go splitter supplies externally computed move coordinates.
 
@@ -72,6 +72,6 @@ The 0.2.0 release changes the cache version so results made before the validator
 
 ## Compatibility limits
 
-Blood is pre-alpha. This port was tested against local provider simulations. Live provider access, exe.dev discovery and every Git pager configuration remain unverified. The port uses its own parsers, validation messages and tool feedback. Edge cases in nested Python, embedded imports and mixed line endings can differ from Go. Oversized inputs are limited to 4 MiB and 32 chunks. The public Blood API takes a model identifier rather than implementing Go's arbitrary model interface.
+Blood is pre-alpha. This port was tested against local provider simulations. Live provider access, exe.dev discovery and every Git pager configuration remain unverified. The port uses its own parsers and validation messages. Edge cases in nested Python, embedded imports and mixed line endings can differ from Go. Oversized inputs are limited to 4 MiB and 32 chunks. The public Blood API takes a model identifier rather than implementing Go's arbitrary model interface.
 
 Ported from Bold Software's Apache-2.0 project. Original prompt text, test cases and fixtures are included under the upstream terms. See [LICENSE](../LICENSE) and the [fixture notes](../meat/testdata/python/README.md).
