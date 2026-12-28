@@ -163,6 +163,16 @@ with (
     code, out, err = meat(stdin=odd)
     assert code == 0 and out.endswith("\n-caf\ufffd\n+tea\n"), (out, err)
 
+    # A plan that breaks a rule is refused, or repaired by showing more.
+    loose = pathlib.Path(tmp, "loose.json")
+    loose.write_text(json.dumps({"remove": [], "fold": [{"start_line": 5, "end_line": 6}]}))
+    pair = b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-one\n+two\n"
+    refused(1, "must all be JSON arrays", "-plan", str(loose))
+    code, out, err = meat("-plan", str(loose), "-repair", stdin=pair)
+    assert code == 0 and out.endswith("\n-one\n+two\n"), (out, err)
+    assert err == "meat: shows 2 more changed lines than the plan asked for\n", err
+    refused(1, "-repair needs -plan", "-repair")
+
     # The staged and unstaged changes.
     pathlib.Path(repo, "a.txt").write_text("three\n")
     assert "+three\n" in meat("-w")[1]

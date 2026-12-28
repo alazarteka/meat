@@ -136,8 +136,8 @@ priv fn validate(lines: Vec<str>,mut rows: Vec<Row>,pairs: Vec<Pair>,mut problem
     }
     if python {
         for side in ["+","-"] {
-            let issue = python_guard(lines,mut rows,side)
-            if issue != "" && !problems.contains(issue) { problems.push(move issue) }
+            let issue = python_guard(lines,mut rows,side,0,lines.len())
+            if issue.text != "" && !problems.contains(issue.text) { problems.push(move issue.text) }
         }
     }
 }

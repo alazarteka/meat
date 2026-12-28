@@ -58,6 +58,7 @@ The 0.2.0 release changes the cache version so results made before the validator
 - Online review sends the diff and potentially additional repository text from `read_file` and `grep` to the provider. Only use trusted repositories and approved endpoints. Even piped input can use repository context when run inside a checkout. The transport uses libcurl in-process with TLS verification enabled. Request bodies stay in memory. Each provider response is capped at 4 MiB.
 - Results contain source code. The default cache is `~/.meat`. Set `MEAT_CACHE=''` to disable it or `-no-cache` to refresh. Results cached by the Go version are not reused. Commit ids, dates and blob ids are not part of that identity, so a rebase or amend that leaves the change and message identical stays cached and shows the current ids. The code around the change may have moved on since; `-no-cache` judges it afresh.
 - `-plan FILE` applies a plan without a model. Supply JSON with `remove`, `fold` and `replace` arrays and an optional `summary`. Coordinates are one-based and inclusive. See the fixtures for examples.
+- `-repair`, with `-plan`, changes a plan that breaks a rule instead of refusing it. It shows more of the diff, line by line, until every check passes. The one thing it hides beyond the plan is the header and context of a hunk whose changes the plan already hides. The number of extra changed lines goes to stderr.
 
 ## Implementation
 
@@ -66,6 +67,7 @@ The 0.2.0 release changes the cache version so results made before the validator
 | `main.blood` | CLI, Git selection, cache, JSON, pager and color |
 | `volatile.blood` | Ids and dates that a rebase rewrites, for the cache |
 | `plan.blood`, `structure.blood` | Source-coordinate edits, metadata checks and rendering |
+| `repair.blood` | Turning a refused plan into one the checks accept |
 | `guards.blood`, `python.blood`, `imports.blood` | Moved blocks, Python suites and imports |
 | `split.blood` | Cutting an oversized diff between files, hunks or rows that can stand apart |
 | `chunks.blood` | Running and merging the pieces, token counts and the public `abridge_with_model` entry point |

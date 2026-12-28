@@ -94,13 +94,15 @@ priv fn unknown_field(object: std.json.Cursor,known: str) -> str fails { std.jso
 
 priv struct Parsed { plan: Plan = Plan { remove:[],replace:[],fold:[] }, error: str = "" }
 
-priv fn parse_plan(input: str) -> Parsed {
+// A lenient reader takes a missing list as an empty one.
+priv fn parse_plan(input: str,lenient: bool = false) -> Parsed {
     let c = std.json.Cursor.new(input)
     let parsed = Parsed {}
     let known = "remove replace fold summary"
     let extra = unknown_field(c,known) ?? return Parsed { error:"not a JSON object" }
     if extra != "" { return Parsed { error:"unknown field \"$extra\"" } }
     for name in ["remove","replace","fold"] {
+        if lenient && (try c.field(name)) is .Err(_) { continue }
         let list = c.field(name) ?? return Parsed { error:"remove, replace, and fold must all be JSON arrays (use [] when empty)" }
         if !raw(list).starts_with("[") { return Parsed { error:"remove, replace, and fold must all be JSON arrays (use [] when empty)" } }
         let fields = if name == "replace" { "line old new" } else { "start_line end_line" }

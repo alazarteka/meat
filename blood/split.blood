@@ -94,7 +94,7 @@ priv fn read_source(diff: str,budget: u64) -> Source {
     hide_moved_imports(mut rows,pairs)
     let moved: Vec<bool> = []
     for i in 0..rows.len() { moved.push(rows[i].auto && !before[i]) }
-    guard_imports(lines,mut rows)
+    guard_imports(lines,mut rows,0,lines.len())
     let ends: Vec<str> = []
     let parts = diff.split("\n")
     let inside: Vec<bool> = []

@@ -146,7 +146,7 @@ priv fn source(rev: str) -> Input needs { std.sys.Stdio,std.sys.Fs,std.sys.Proce
 priv fn too_large() -> str { "diff is over the 4 MiB limit, try a narrower range (a single commit, or one file with `git diff -- <path> | meat`)" }
 
 priv struct Options {
-    model: str = "", rev: str = "", plan: str = "", json: bool = false, fresh: bool = false,
+    model: str = "", rev: str = "", plan: str = "", json: bool = false, repair: bool = false, fresh: bool = false,
     staged: bool = false, worktree: bool = false, help: bool = false, error: str = "", misuse: bool = false
 }
 
@@ -179,11 +179,12 @@ priv fn parse_args(args: Vec<str>) -> Options {
             if name == "model" { o.model = value.clone() } else { o.plan = value.clone() }
             continue
         }
-        if name != "json" && name != "no-cache" && name != "staged" && name != "w" { return Options { error:"flag provided but not defined: -$name",misuse:true } }
+        if name != "json" && name != "repair" && name != "no-cache" && name != "staged" && name != "w" { return Options { error:"flag provided but not defined: -$name",misuse:true } }
         let value = if has { given.clone() } else { "true" }
         if value != "true" && value != "false" && value != "1" && value != "0" { return Options { error:"invalid boolean value \"$value\" for -$name",misuse:true } }
         let on = value == "true" || value == "1"
         if name == "json" { o.json = on }
+        if name == "repair" { o.repair = on }
         if name == "no-cache" { o.fresh = on }
         if name == "staged" { o.staged = on }
         if name == "w" { o.worktree = on }
@@ -192,6 +193,7 @@ priv fn parse_args(args: Vec<str>) -> Options {
     else if (o.staged || o.worktree) && !revs.is_empty() { o.error = "-staged/-w cannot be combined with a revision argument" }
     else if revs.len() > 1 { o.error = "too many arguments: want at most one revision, got ${revs.len()}" }
     o.rev = if o.staged { "-staged" } else if o.worktree { "-w" } else if revs.is_empty() { "" } else { revs[0].clone() }
+    if o.repair && o.plan == "" && o.error == "" { o.error = "-repair needs -plan" }
     // It would reach git as an option.
     if !revs.is_empty() && revs[0].starts_with("-") && o.error == "" { o.error = "bad revision \"${revs[0]}\"" }
     o
@@ -243,11 +245,13 @@ priv fn run_cli() -> u8 needs { Http, std.sys.Stdio,std.sys.Env,std.sys.Process,
     if diff.len() > 4194304 { return fail_cli(too_large()) }
     if options.plan != "" {
         let data = std.sys.Fs.read_text(options.plan) ?? return fail_cli("cannot read the plan ${options.plan}")
-        let parsed = parse_plan(data)
+        let parsed = parse_plan(data,options.repair)
         if parsed.error != "" { return fail_cli("invalid plan: ${parsed.error}") }
-        let reading = apply(diff,parsed.plan)
+        let fixed = if options.repair { repair(diff,parsed.plan) } else { Repaired { plan:parsed.plan.clone(),reading:apply(diff,parsed.plan) } }
+        let reading = move fixed.reading
         if reading.error != "" { return fail_cli(reading.error) }
         render(output(Answer { summary:std.json.Cursor.new(data).str_or("summary","Offline plan") ?? "Offline plan",reading:move reading }),json)
+        if fixed.shown > 0 { std.sys.Stdio.eprintln("meat: shows ${fixed.shown} more changed lines than the plan asked for") }
         return 0
     }
     let home = env("HOME")

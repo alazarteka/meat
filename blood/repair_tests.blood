@@ -1,0 +1,117 @@
+namespace meat
+
+// Rows of the diff that a plan hides, leaving out ranges that do not exist.
+priv fn hides(plan: Plan,lines: u64) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for list in [plan.remove.clone(),plan.fold.clone()] {
+        for r in list {
+            if span_issue("",r,lines) != "" { continue }
+            for i in r.start_line-1..r.end_line { let _ = out.insert(i) }
+        }
+    }
+    out
+}
+
+// What went wrong with a repair, or "".
+priv fn repair_fault(diff: str,plan: Plan) -> str {
+    let strict = apply(diff,plan)
+    let fixed = repair(diff,plan)
+    if strict.error == "" { return if fixed.reading.text == strict.text && fixed.shown == 0 { "" } else { "changed a good plan" } }
+    if unsupported(diff) != "" { return if fixed.reading.error == strict.error { "" } else { "accepted an unsupported diff" } }
+    let again = apply(diff,fixed.plan)
+    if again.error != "" { return "still refused: ${again.error}" }
+    if again.text != fixed.reading.text { return "the plan and the reading differ" }
+    let lines = diff.lines()
+    let rows = classify(lines)
+    let asked = hides(plan,lines.len())
+    for i in hides(fixed.plan,lines.len()).items() {
+        if (rows[i].mark == "+" || rows[i].mark == "-") && !rows[i].auto && !asked.contains(i) { return "hides line ${i+1}, which the plan showed" }
+    }
+    ""
+}
+
+test "every upstream plan can be repaired" {
+    provide { std.sys.Host } {
+        let failures: u64 = 0
+        for line in std.sys.Fs.read_text("testdata/upstream.jsonl")?.lines() {
+            let c = std.json.Cursor.new(line)
+            let fault = repair_fault(c.field("diff")?.as_str()?,parse_plan(raw(c.field("plan")?)).plan)
+            if fault != "" { std.sys.Stdio.eprintln("${field(c,"test")}: $fault"); failures += 1 }
+        }
+        assert failures == 0
+    }
+}
+
+test "a repair of random plans is accepted and hides no change the plan showed" {
+    provide { std.sys.Host } {
+        let failures: u64 = 0
+        let seed: u64 = 7
+        for line in std.sys.Fs.read_text("testdata/upstream.jsonl")?.lines() {
+            let diff = std.json.Cursor.new(line).field("diff")?.as_str()?
+            let n = diff.lines().len()
+            if n == 0 { continue }
+            for round in 0..6 {
+                let plan = Plan { remove:[],replace:[],fold:[] }
+                for k in 0..=round {
+                    seed = (seed*1103515245+12345)%2147483648
+                    let start = 1+(seed/65536)%n
+                    let span = Span { start_line:start,end_line:start+(seed/1024)%8 }
+                    if k%2 == 0 { plan.remove.push(span) } else { plan.fold.push(span) }
+                }
+                let fault = repair_fault(diff,plan)
+                if fault != "" { std.sys.Stdio.eprintln("${std.json.encode(plan)}: $fault\n$diff"); failures += 1 }
+            }
+        }
+        assert failures == 0
+    }
+}
+
+priv const SUITE: str = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -0,0 +1,5 @@\n+def f(a):\n+    x = [\n+        a,\n+    ]\n+    return x\n"
+
+test "a row that a check objects to is shown again" {
+    // Hides an opening bracket, but neither its contents nor the end.
+    let r = repair(SUITE,Plan { remove:[Span { start_line:6,end_line:6 }],replace:[],fold:[] })
+    assert r.reading.error == ""
+    assert r.shown == 1
+    assert r.reading.kept == 5
+}
+
+test "a good fold beside a bad one stays" {
+    let diff = "${SUITE}diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n@@ -0,0 +1,3 @@\n+one()\n+two()\n+three()\n"
+    let r = repair(diff,Plan { remove:[Span { start_line:6,end_line:6 }],replace:[],fold:[Span { start_line:14,end_line:16 }] })
+    assert r.shown == 1
+    assert r.reading.folds == 1
+}
+
+test "a hunk whose changes are all hidden goes away with its headers" {
+    let diff = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1,2 @@\n keep\n+one\n@@ -9 +10,2 @@\n more\n+two\n"
+    let r = repair(diff,Plan { remove:[Span { start_line:6,end_line:6 }],replace:[],fold:[] })
+    assert r.reading.text == "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -9 +10,2 @@\n more\n+two\n"
+    assert r.shown == 0
+    let all = repair(diff,Plan { remove:[Span { start_line:6,end_line:6 },Span { start_line:9,end_line:9 }],replace:[],fold:[] })
+    assert all.reading.error == "" && all.reading.kept == 0
+}
+
+test "a fold over both sides is split" {
+    let diff = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,2 +1,2 @@\n-a()\n-b()\n+c()\n+d()\n"
+    let r = repair(diff,Plan { remove:[],replace:[],fold:[Span { start_line:5,end_line:8 }] })
+    assert r.reading.folds == 2 && r.shown == 0
+}
+
+test "ranges and replacements that make no sense are left out" {
+    let bad = Plan { remove:[Span { start_line:8,end_line:900 }],fold:[],replace:[Edit { line:5,old:"nowhere",new:"..." },Edit { line:0,old:"a",new:"..." }] }
+    let r = repair(SUITE,bad)
+    assert r.reading.error == "" && r.reading.kept == 5
+}
+
+test "a moved block gets one treatment" {
+    let diff = "diff --git a/a b/a\n@@\n-first = prepare(source)\n-second = transform(first)\n-publish_result(second)\n-old()\n@@\n+first = prepare(source)\n+second = transform(first)\n+publish_result(second)\n+new()\n"
+    let r = repair(diff,Plan { remove:[],replace:[],fold:[Span { start_line:3,end_line:5 }] })
+    assert r.reading.error == "" && r.shown == 3
+}
+
+test "a missing list is empty only for a lenient reader" {
+    assert parse_plan("{\"remove\":[],\"fold\":[]}").error != ""
+    assert parse_plan("{\"remove\":[],\"fold\":[]}",true).error == ""
+    assert parse_plan("{\"remove\":[],\"folds\":[]}",true).error != ""
+}
