@@ -49,12 +49,12 @@ test "a revision in the save command survives the shell" {
 // Agents see about 30 KB of a command's output, so a long diff comes in parts.
 priv const PART: u64 = 26000
 
-// The rows from first to last, or fewer if they would not fit in a part.
-priv fn rows_from(lines: Vec<str>,first: u64,last: u64) -> str {
+// The rows from first to last, or fewer if they would not fit in size.
+priv fn rows_from(lines: Vec<str>,first: u64,last: u64,size: u64 = PART) -> str {
     let out = ""
     for i in first-1..std.num.min(last,lines.len()) {
         let row = "${i+1}|${lines[i]}\n"
-        if out != "" && out.len()+row.len() > PART { break }
+        if out != "" && out.len()+row.len() > size { break }
         out.push(row)
     }
     out
@@ -65,7 +65,10 @@ priv fn number_rows(diff: str,rev: str) -> str {
     let lines = diff.lines()
     let changed: u64 = 0
     for row in classify(lines) { if row.mark == "+" || row.mark == "-" { changed += 1 } }
-    let body = rows_from(lines,1,lines.len())
+    // The commands for the other parts take room in the first one.
+    let total = diff.len()+8*lines.len()
+    let list = if total > PART { (total/PART+2)*(shell_word(rev).len()+44) } else { 0 }
+    let body = rows_from(lines,1,lines.len(),PART-std.num.min(list,PART/2))
     let out = "# ${lines.len()} rows, $changed changed. Rows are numbered as N|source.\n# Save a plan with: meat -save ${planner_key(diff)[0..12]} ${shell_word(rev)} <<'PLAN'\n"
     let moves = move_hints(moved_blocks(diff))
     if moves != "" { out.push("# Moved unchanged, treat both sides alike: $moves\n") }
@@ -106,6 +109,10 @@ test "a long diff is numbered in parts that miss nothing" {
         if line.starts_with("+") || line.contains("|") { if !line.starts_with("#") { seen += 1 } }
     }
     assert parts == 2 && seen == 3004
+    // Close to the largest diff, with the longest list of parts.
+    let big = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -0,0 +1,190000 @@\n"
+    for i in 0..190000 { big.push("+a short line of code\n") }
+    assert number_rows(big,"HEAD").len() < 28000
     assert !number_rows("diff --git a/a b/a\n@@ -1 +1 @@\n-a\n+b\n","HEAD").contains("-rows")
     assert row_range("3-9").end_line == 9 && row_range("9-3").start_line == 0 && row_range("x").start_line == 0
 }
