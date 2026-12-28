@@ -146,7 +146,7 @@ priv fn source(rev: str) -> Input needs { std.sys.Stdio,std.sys.Fs,std.sys.Proce
 priv fn too_large() -> str { "diff is over the 4 MiB limit, try a narrower range (a single commit, or one file with `git diff -- <path> | meat`)" }
 
 priv struct Options {
-    model: str = "", rev: str = "", plan: str = "", json: bool = false, repair: bool = false, fresh: bool = false,
+    model: str = "", rev: str = "", plan: str = "", save: str = "", rows: str = "", number: bool = false, rules: bool = false, json: bool = false, repair: bool = false, fresh: bool = false,
     staged: bool = false, worktree: bool = false, help: bool = false, error: str = "", misuse: bool = false
 }
 
@@ -155,6 +155,8 @@ priv fn parse_args(args: Vec<str>) -> Options {
     let revs: Vec<str> = []
     let i: u64 = 0
     let flags = true
+    let saving = false
+    let ranged = false
     while i < args.len() {
         let arg = args[i]
         i += 1
@@ -169,21 +171,23 @@ priv fn parse_args(args: Vec<str>) -> Options {
             name = name[0..at].clone()
         }
         if name == "h" || name == "help" { o.help = true; return o }
-        if name == "model" || name == "plan" {
+        if name == "model" || name == "plan" || name == "save" || name == "rows" {
             let value = given.clone()
             if !has {
                 if i == args.len() { return Options { error:"flag needs an argument: -$name",misuse:true } }
                 value = args[i].clone()
                 i += 1
             }
-            if name == "model" { o.model = value.clone() } else { o.plan = value.clone() }
+            if name == "model" { o.model = value.clone() } else if name == "plan" { o.plan = value.clone() } else if name == "rows" { o.rows = value.clone(); ranged = true } else { o.save = value.clone(); saving = true }
             continue
         }
-        if name != "json" && name != "repair" && name != "no-cache" && name != "staged" && name != "w" { return Options { error:"flag provided but not defined: -$name",misuse:true } }
+        if name != "json" && name != "number" && name != "rules" && name != "repair" && name != "no-cache" && name != "staged" && name != "w" { return Options { error:"flag provided but not defined: -$name",misuse:true } }
         let value = if has { given.clone() } else { "true" }
         if value != "true" && value != "false" && value != "1" && value != "0" { return Options { error:"invalid boolean value \"$value\" for -$name",misuse:true } }
         let on = value == "true" || value == "1"
         if name == "json" { o.json = on }
+        if name == "number" { o.number = on }
+        if name == "rules" { o.rules = on }
         if name == "repair" { o.repair = on }
         if name == "no-cache" { o.fresh = on }
         if name == "staged" { o.staged = on }
@@ -193,6 +197,9 @@ priv fn parse_args(args: Vec<str>) -> Options {
     else if (o.staged || o.worktree) && !revs.is_empty() { o.error = "-staged/-w cannot be combined with a revision argument" }
     else if revs.len() > 1 { o.error = "too many arguments: want at most one revision, got ${revs.len()}" }
     o.rev = if o.staged { "-staged" } else if o.worktree { "-w" } else if revs.is_empty() { "" } else { revs[0].clone() }
+    if saving && o.save == "" && o.error == "" { o.error = "-save needs the id that -number printed" }
+    if o.error == "" && ((o.number && (o.plan != "" || o.json)) || (o.save != "" && (o.plan != "" || o.number))) { o.error = "-number, -save and -plan do not go together" }
+    if ranged && o.error == "" && (!o.number || row_range(o.rows).start_line == 0) { o.error = "-rows takes a range such as 1-400 and needs -number" }
     if o.repair && o.plan == "" && o.error == "" { o.error = "-repair needs -plan" }
     // It would reach git as an option.
     if !revs.is_empty() && revs[0].starts_with("-") && o.error == "" { o.error = "bad revision \"${revs[0]}\"" }
@@ -209,6 +216,8 @@ test "command lines" {
     assert parse_args(["-staged","HEAD"]).error.contains("cannot be combined") && parse_args(["HEAD","-w"]).error.contains("cannot be combined")
     assert parse_args(["a","b"]).error.contains("too many arguments") && !parse_args(["a","b"]).misuse
     assert parse_args(["--","--output=x"]).error.contains("bad revision")
+    assert parse_args(["-save","0123456789ab","-w"]).save == "0123456789ab" && parse_args(["-number","HEAD"]).number
+    assert parse_args(["-save","0123456789ab","-plan","p"]).error.contains("do not go together") && parse_args(["-save="]).error.contains("needs the id")
     for args in ["-nope","-model","-json=maybe"] { assert parse_args([args.clone()]).misuse }
 }
 
@@ -234,15 +243,25 @@ priv fn run_cli() -> u8 needs { Http, std.sys.Stdio,std.sys.Env,std.sys.Process,
     if options.help { std.sys.Stdio.eprintln(usage()); return 0 }
     if options.misuse { return misused(options.error) }
     if options.error != "" { return fail_cli(options.error) }
+    if options.rules { std.sys.Stdio.write_out("${planner_rules()}\n") ?? (); return 0 }
     let json = options.json
     let model = options.model.clone()
     if model == "" { model = env("MEAT_MODEL") }
     if model == "" { model = "gpt-5.6-sol" }
-    let input = source(options.rev)
+    // These two never read a diff from stdin, which holds the plan for -save.
+    let rev = if options.rev == "" && (options.number || options.save != "") { "HEAD" } else { options.rev.clone() }
+    let input = source(rev)
     if input.error != "" { return fail_cli(input.error) }
     let diff = move input.diff
     if diff.trim() == "" { return fail_cli("no diff to read (${input.name})") }
     if diff.len() > 4194304 { return fail_cli(too_large()) }
+    if options.rows != "" {
+        let r = row_range(options.rows)
+        std.sys.Stdio.write_out(rows_from(diff.lines(),r.start_line,r.end_line)) ?? ()
+        return 0
+    }
+    if options.number { std.sys.Stdio.write_out(number_rows(diff,rev)) ?? (); return 0 }
+    if options.save != "" { return save_plan(diff,options.save,json) }
     if options.plan != "" {
         let data = std.sys.Fs.read_text(options.plan) ?? return fail_cli("cannot read the plan ${options.plan}")
         let parsed = parse_plan(data,options.repair)
@@ -254,21 +273,23 @@ priv fn run_cli() -> u8 needs { Http, std.sys.Stdio,std.sys.Env,std.sys.Process,
         if fixed.shown > 0 { std.sys.Stdio.eprintln("meat: shows ${fixed.shown} more changed lines than the plan asked for") }
         return 0
     }
-    let home = env("HOME")
-    let dir = std.sys.Env.var("MEAT_CACHE") ?? if home == "" { "" } else { "$home/.meat" }
+    let dir = cache_dir()
     let path = ""
+    let planned = "" // where an agent's own result for this diff would be
     let masked = Masked {}
     if dir != "" {
         let protocol = "blood-v7${rubric()}${openai_tools()}${claude_tools()}${prompt("",[],true)}${prompt("",[],false)}${user_prompt_moves()}${no_tool_call_nudge()}"
         masked = mask_volatile("$protocol\n$model\n",diff)
         let key = std.enc.hex_32(std.crypto.sha256(masked.text))
         path = "$dir/$key.json"
-        let cached = if options.fresh { "" } else { std.sys.Fs.read_text(path) ?? "" }
-        if (try std.json.decode<CacheEntry>(cached)) is .Ok(entry) {
-            let r = move entry.result
-            if restore_volatile(mut r,entry.volatile,masked.lines) {
+        planned = "$dir/${planner_key(diff)}.json"
+        if !options.fresh {
+            // Asking for a model by name asks for that model's result.
+            for at in [planned.clone(),path.clone()] {
+                if at == planned && options.model != "" { continue }
+                let .Some(r) = cached_at(at,masked.lines) else { continue }
                 render(r,json)
-                std.sys.Stdio.eprintln("\nmeat: cached (sha ${key[0..12]})")
+                std.sys.Stdio.eprintln("\nmeat: cached (sha ${at[dir.len()+1..dir.len()+13]})")
                 return 0
             }
         }
@@ -281,8 +302,8 @@ priv fn run_cli() -> u8 needs { Http, std.sys.Stdio,std.sys.Env,std.sys.Process,
     tell(progress,"")
     if best.reading.error != "" { return fail_cli(best.reading.error) }
     if dir != "" {
-        std.sys.Fs.create_dir_mode(dir,448) ?? ()
-        std.sys.Fs.write_atomic(path,std.json.encode(CacheEntry { result:output(best),volatile:masked.lines.clone() })) ?? ()
+        let _ = keep(dir,path,move output(best),masked.lines)
+        std.sys.Fs.remove(planned) ?? () // this result is newer
     }
     let elapsed = std.sys.Clock.now()-start
     render(output(best),json)

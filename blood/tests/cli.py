@@ -193,6 +193,29 @@ with (
     refused(1, "credentials", MEAT_CACHE=str(folder), OPENAI_BASE_URL="", OPENAI_API_KEY="")
     assert not list(folder.glob("*.json"))
 
+    # An agent numbers a diff, saves its plan, and a plain meat shows the result
+    # without credentials. A plan for another diff is refused.
+    offline = {**saved, "OPENAI_BASE_URL": "", "OPENAI_API_KEY": ""}
+    rules = meat("-rules", **offline)[1]
+    assert "## Edit protocol" in rules and "preview_plan" not in rules
+    out = meat("-number", "HEAD~1", **offline)[1]
+    ident = re.search(r"meat -save ([0-9a-f]{12}) HEAD~1 <<", out)[1]
+    row = int(re.search(r"^(\d+)\|\+two$", out, flags=re.M)[1])
+    drop = {"remove": [{"start_line": row, "end_line": row}], "summary": "By an agent"}
+    text = json.dumps(drop).encode()
+    code, out, err = meat("-save", ident, "HEAD~1", stdin=text, **offline)
+    assert (code, out) == (0, "saved, kept 1/2 changed lines in 1/1 files\n"), (out, err)
+    out = meat("HEAD~1", **offline)[1]
+    assert out.startswith("# By an agent\n# kept 1/2") and "+two" not in out, out
+    assert "# Changed it" in meat("HEAD~1", "-model", "gpt-5.6-sol", **saved)[1]
+    refused(1, "run meat -number again", "-save", ident, "HEAD", stdin=text, **offline)
+    refused(1, "summary must not be empty", "-save", ident, "HEAD~1", stdin=b"{}", **offline)
+    refused(1, "invalid plan", "-save", ident, "HEAD~1", stdin=b"plan", **offline)
+    refused(1, "nowhere to save", "-save", ident, "HEAD~1", stdin=text, MEAT_CACHE="")
+    # A model asked again replaces the agent's result.
+    assert "# Changed it" in meat("HEAD~1", "-no-cache", **saved)[1]
+    assert "# Changed it" in meat("HEAD~1", **offline)[1]
+
     # On a terminal: one line of progress that is wiped, git's colors, git's pager.
     shown = terminal("HEAD~1", GIT_PAGER="cat")
     assert "\r\x1b[Kmeat: thinking (turn 1)" in shown, shown
