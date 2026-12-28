@@ -59,6 +59,7 @@ The 0.2.0 release changes the cache version so results made before the validator
 - Results contain source code. The default cache is `~/.meat`. Set `MEAT_CACHE=''` to disable it or `-no-cache` to refresh. Results cached by the Go version are not reused. Commit ids, dates and blob ids are not part of that identity, so a rebase or amend that leaves the change and message identical stays cached and shows the current ids. The code around the change may have moved on since; `-no-cache` judges it afresh.
 - `-plan FILE` applies a plan without a model. Supply JSON with `remove`, `fold` and `replace` arrays and an optional `summary`. Coordinates are one-based and inclusive. See the fixtures for examples.
 - `-repair`, with `-plan`, changes a plan that breaks a rule instead of refusing it. It shows more of the diff, line by line, until every check passes. The one thing it hides beyond the plan is the header and context of a hunk whose changes the plan already hides. The number of extra changed lines goes to stderr.
+- `-rules`, `-number` and `-save` let a coding agent do the reading in place of a provider, so no API key is needed. `meat -number REV` prints the diff with line numbers, the moved blocks and the command that saves a plan. A diff over 26 KB comes in parts, because agents see about 30 KB of a command's output. `-rows 401-800` prints another part. `meat -save ID REV` reads the plan on stdin, repairs it and puts the result in the cache, where a plain `meat REV` finds it. The id stands for the numbered diff: if the diff has changed since, the plan is refused. A saved plan comes before a cached model result, unless `-model` names a model. `-no-cache` asks the model and replaces both.
 
 ## Implementation
 
@@ -67,6 +68,7 @@ The 0.2.0 release changes the cache version so results made before the validator
 | `main.blood` | CLI, Git selection, cache, JSON, pager and color |
 | `volatile.blood` | Ids and dates that a rebase rewrites, for the cache |
 | `plan.blood`, `structure.blood` | Source-coordinate edits, metadata checks and rendering |
+| `planner.blood` | Numbering, rules and saved plans for an agent |
 | `repair.blood` | Turning a refused plan into one the checks accept |
 | `guards.blood`, `python.blood`, `imports.blood` | Moved blocks, Python suites and imports |
 | `split.blood` | Cutting an oversized diff between files, hunks or rows that can stand apart |
