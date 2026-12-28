@@ -292,13 +292,11 @@ pub fn apply(diff: str, plan: Plan) -> Reading {
     apply_with(diff,plan,moved_blocks(diff))
 }
 
-// Whether a block moved depends on the whole diff, so a piece of one is told.
-priv fn apply_with(diff: str,plan: Plan,pairs: Vec<Pair>) -> Reading {
-    let lines = diff.lines()
-    let rows = classify(lines)
-    hide_moved_imports(mut rows,pairs)
-    let problems: Vec<str> = []
-    let fold_end: Map<u64,u64> = Map.new()
+priv struct Placed { fits: bool = true, fold_end: Map<u64,u64> = Map.new() }
+
+// Marks each row with what the plan does to it.
+priv fn place(lines: Vec<str>,mut rows: Vec<Row>,plan: Plan,mut problems: Vec<str>) -> Placed {
+    let placed = Placed {}
     for n in 0..plan.remove.len() {
         let r = plan.remove[n]
         let issue = span_issue("remove[$n]",r,lines.len())
@@ -315,10 +313,10 @@ priv fn apply_with(diff: str,plan: Plan,pairs: Vec<Pair>) -> Reading {
         let r = plan.fold[n]
         let issue = fold_rows(lines,mut rows,r)
         if issue != "" { problems.push("fold[$n]: $issue"); continue }
-        if !rows[r.start_line-1].auto { fold_end.insert(r.start_line-1,r.end_line-1) }
+        if !rows[r.start_line-1].auto { placed.fold_end.insert(r.start_line-1,r.end_line-1) }
     }
     // With a misplaced range, later checks would report what it didn't hide.
-    let placed = problems.is_empty()
+    placed.fits = problems.is_empty()
     let edits: Map<u64,Vec<u64>> = Map.new()
     for index in 0..plan.replace.len() {
         let e = plan.replace[index]
@@ -334,11 +332,11 @@ priv fn apply_with(diff: str,plan: Plan,pairs: Vec<Pair>) -> Reading {
     }
     for i in edits.keys_view() {
         let original = source_body(lines[i])
-        let indexes = edits.get(i) ?? return bad("missing edit")
+        let indexes = edits.get(i) ?? continue
         let sorted: Map<u64,u64> = Map.new()
         let offsets: Vec<u64> = []
         for index in indexes {
-            let at = original.find(plan.replace[index].old) ?? return bad("missing substring")
+            let at = original.find(plan.replace[index].old) ?? continue
             if sorted.contains(at) { problems.push("replace[$index]: span overlaps replace[${sorted.get(at) ?? 0}] on line ${i+1}"); continue }
             offsets.push(at)
             sorted.insert(at,index)
@@ -348,7 +346,7 @@ priv fn apply_with(diff: str,plan: Plan,pairs: Vec<Pair>) -> Reading {
         let cursor: u64 = 0
         let before: u64 = 0
         for at in offsets {
-            let index = sorted.get(at) ?? return bad("unknown replacement")
+            let index = sorted.get(at) ?? continue
             if at < cursor { problems.push("replace[$index]: span overlaps replace[$before] on line ${i+1}"); continue }
             let edit = plan.replace[index]
             rendered.push(original[cursor..at])
@@ -359,8 +357,18 @@ priv fn apply_with(diff: str,plan: Plan,pairs: Vec<Pair>) -> Reading {
         rendered.push(original[cursor..original.len()])
         rows[i].rendered = move rendered
     }
-    if placed {
-        guard_imports(lines,mut rows)
+    placed
+}
+
+// Whether a block moved depends on the whole diff, so a piece of one is told.
+priv fn apply_with(diff: str,plan: Plan,pairs: Vec<Pair>) -> Reading {
+    let lines = diff.lines()
+    let rows = classify(lines)
+    hide_moved_imports(mut rows,pairs)
+    let problems: Vec<str> = []
+    let placed = place(lines,mut rows,plan,mut problems)
+    if placed.fits {
+        guard_imports(lines,mut rows,0,lines.len())
         validate(lines,mut rows,pairs,mut problems)
     }
     if !problems.is_empty() { return all_bad(problems) }
@@ -412,7 +420,7 @@ priv fn apply_with(diff: str,plan: Plan,pairs: Vec<Pair>) -> Reading {
             file = ""
         }
         let content = row.rendered.clone()
-        let end = if row.action == "fold" { fold_end.get(i) ?? i } else { i }
+        let end = if row.action == "fold" { placed.fold_end.get(i) ?? i } else { i }
         if end+1 < lines.len() || diff.ends_with("\n") { content.push(if endings[end].ends_with("\r") { "\r\n" } else { "\n" }) }
         if in_hunk { pending.push(content) } else { file.push(content) }
     }

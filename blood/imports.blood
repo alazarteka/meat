@@ -7,8 +7,8 @@ priv fn placeholder(lines: Vec<str>,mut rows: Vec<Row>,i: u64) {
     rows[i].rendered = "${lines[i][0..width+1]}..."
 }
 
-priv fn guard_imports(lines: Vec<str>,mut rows: Vec<Row>) {
-    for i in 0..lines.len() {
+priv fn guard_imports(lines: Vec<str>,mut rows: Vec<Row>,from: u64,to: u64) {
+    for i in from..to {
         if !rows[i].py || rows[i].mark == "-" || hidden(rows[i]) { continue }
         let text = source_body(lines[i]).trim()
         if !suite(text) { continue }
@@ -31,7 +31,7 @@ priv fn guard_imports(lines: Vec<str>,mut rows: Vec<Row>) {
         placeholder(lines,mut rows,i+1)
     }
     // A no-newline marker cannot outlive the import it describes.
-    for i in 1..lines.len() {
+    for i in std.num.max(from,1)..to {
         if rows[i-1].auto && rows[i].mark == "" && lines[i].starts_with("\\ No newline") { rows[i].auto = true }
     }
 }

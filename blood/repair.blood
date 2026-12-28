@@ -1,0 +1,306 @@
+namespace meat
+
+// Changes a plan that apply refuses into one that it accepts. The checks stay
+// as they are: the result goes through them like any other plan. A repair shows
+// rows again. It hides a row only when every changed row of its hunk is hidden
+// already, because then there is nothing left to read there.
+pub struct Repaired { plan: Plan, reading: Reading, shown: u64 = 0 }
+
+priv struct Draft {
+    act: Vec<u8> = [],    // per row: 0 shown, 1 removed, 2 folded
+    cut: Vec<bool> = [],  // a fold may not continue across the start of this row
+    edits: Map<u64,Vec<Edit>> = Map.new()
+}
+
+pub fn repair(diff: str,plan: Plan) -> Repaired {
+    let first = apply(diff,plan)
+    if first.error == "" || unsupported(diff) != "" { return Repaired { plan:plan.clone(),reading:move first } }
+    let lines = diff.lines()
+    let pairs = moved_blocks(diff)
+    let base = classify(lines)
+    hide_moved_imports(mut base,pairs)
+    let draft = drafted(lines,base,plan)
+    for pair in pairs {
+        for at in [pair.minus,pair.plus] {
+            draft.cut[at] = true
+            if at+pair.size < lines.len() { draft.cut[at+pair.size] = true }
+        }
+    }
+    let wanted = draft.act.clone()
+    let rows = classify(lines)
+    let files = file_starts(lines)
+    let stale: Vec<bool> = []
+    for _ in files { stale.push(true) }
+    // Every round shows more rows, so this ends.
+    while true {
+        for pair in pairs { mirror(mut draft,base,pair) }
+        let again = false
+        for f in 0..files.len()-1 {
+            if !stale[f] && !unsettled(lines,base,draft,files[f],files[f+1]) { continue }
+            stale[f] = false
+            if repair_file(lines,base,mut rows,mut draft,files[f],files[f+1]) { again = true }
+        }
+        if !again { break }
+    }
+    let fixed = drafted_plan(lines,base,draft,0,lines.len())
+    let reading = apply(diff,fixed)
+    if reading.error != "" {
+        // No known plan gets here. Showing everything is always safe.
+        fixed = Plan { remove:[],replace:[],fold:[] }
+        reading = apply(diff,fixed)
+        for i in 0..lines.len() { draft.act[i] = 0 }
+    }
+    let shown: u64 = 0
+    for i in 0..lines.len() {
+        if wanted[i] != 0 && draft.act[i] == 0 && !base[i].auto && (base[i].mark == "+" || base[i].mark == "-") { shown += 1 }
+    }
+    Repaired { plan:move fixed,reading:move reading,shown:shown }
+}
+
+// Where each file section starts, and the end of the diff.
+priv fn file_starts(lines: Vec<str>) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    for i in 1..lines.len() { if lines[i].starts_with("diff --git ") { starts.push(i) } }
+    starts.push(lines.len())
+    starts
+}
+
+// A range that does not exist says nothing about what to hide, so it is dropped.
+priv fn drafted(lines: Vec<str>,base: Vec<Row>,plan: Plan) -> Draft {
+    let draft = Draft {}
+    for _ in lines { draft.act.push(0); draft.cut.push(false) }
+    for r in plan.remove {
+        if span_issue("",r,lines.len()) != "" { continue }
+        for i in r.start_line-1..r.end_line { draft.act[i] = 1 }
+    }
+    // A row that is both removed and folded is folded, which leaves a mark.
+    for r in plan.fold {
+        if span_issue("",r,lines.len()) != "" { continue }
+        draft.cut[r.start_line-1] = true
+        if r.end_line < lines.len() { draft.cut[r.end_line] = true }
+        for i in r.start_line-1..r.end_line { if base[i].mark != "" { draft.act[i] = 2 } }
+    }
+    for e in plan.replace {
+        if e.line == 0 || e.line > lines.len() { continue }
+        let i = e.line-1
+        if base[i].auto || elision_issue(lines,base,e) != "" { continue }
+        let at = source_body(lines[i]).find(e.old) ?? continue
+        let list = draft.edits.remove(i) ?? []
+        let clash = false
+        for other in list {
+            let start = source_body(lines[i]).find(other.old) ?? 0
+            if at < start+other.old.len() && start < at+e.old.len() { clash = true }
+        }
+        if !clash { list.push(e.clone()) }
+        draft.edits.insert(i,move list)
+        draft.act[i] = 0
+    }
+    draft
+}
+
+priv fn show(mut draft: Draft,i: u64) { draft.act[i] = 0 }
+
+// Both sides of a moved block get the treatment that shows more.
+priv fn mirror(mut draft: Draft,base: Vec<Row>,pair: Pair) {
+    for k in 0..pair.size {
+        let a = pair.minus+k
+        let b = pair.plus+k
+        if base[a].auto || base[b].auto { continue }
+        if draft.act[a] != draft.act[b] { show(mut draft,a); show(mut draft,b) }
+        if draft.cut[a] || draft.cut[b] { draft.cut[a] = true; draft.cut[b] = true }
+        if !same_edits(draft,a,b) { let _ = draft.edits.remove(a); let _ = draft.edits.remove(b) }
+    }
+}
+
+priv fn same_edits(draft: Draft,a: u64,b: u64) -> bool {
+    let .Some(x) = draft.edits.lookup(a) else { return !draft.edits.contains(b) }
+    let .Some(y) = draft.edits.lookup(b) else { return false }
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() { if x[i].old != y[i].old || x[i].new != y[i].new { return false } }
+    true
+}
+
+// The row after the fold that starts at i. One fold covers one side of one hunk.
+priv fn fold_end(base: Vec<Row>,draft: Draft,i: u64,to: u64) -> u64 {
+    let j = i+1
+    while j < to && draft.act[j] == 2 && !draft.cut[j] && !base[j].auto && base[j].mark == base[i].mark && base[j].hunk == base[i].hunk { j += 1 }
+    j
+}
+
+// A fold of one row would hide nothing worth a "...".
+priv fn show_single_folds(base: Vec<Row>,mut draft: Draft,from: u64,to: u64) -> bool {
+    let changed = false
+    let i = from
+    while i < to {
+        if draft.act[i] != 2 || base[i].auto { i += 1; continue }
+        let end = fold_end(base,draft,i,to)
+        if end == i+1 { show(mut draft,i); changed = true }
+        i = end
+    }
+    changed
+}
+
+priv fn unsettled(lines: Vec<str>,base: Vec<Row>,draft: Draft,from: u64,to: u64) -> bool {
+    for i in from..to {
+        if draft.act[i] == 2 && !base[i].auto && fold_end(base,draft,i,to) == i+1 && (i == from || draft.act[i-1] != 2 || fold_end(base,draft,i-1,to) == i) { return true }
+    }
+    false
+}
+
+priv fn drafted_plan(lines: Vec<str>,base: Vec<Row>,draft: Draft,from: u64,to: u64) -> Plan {
+    let plan = Plan { remove:[],replace:[],fold:[] }
+    let i = from
+    while i < to {
+        let end = i+1
+        if draft.act[i] == 1 {
+            while end < to && draft.act[end] == 1 { end += 1 }
+            plan.remove.push(Span { start_line:i+1,end_line:end })
+        } else if draft.act[i] == 2 && !base[i].auto {
+            end = fold_end(base,draft,i,to)
+            plan.fold.push(Span { start_line:i+1,end_line:end })
+        } else if draft.act[i] == 0 {
+            if draft.edits.lookup(i) is .Some(list) { for e in list { plan.replace.push(e.clone()) } }
+        }
+        i = end
+    }
+    plan
+}
+
+// Headers follow from the rows below them.
+priv fn settle_headers(lines: Vec<str>,base: Vec<Row>,mut draft: Draft,from: u64,to: u64) {
+    let source = false // a source row is shown, so the file needs its header
+    let extra = false  // a rename, a mode change or a binary file is shown
+    let imports = false
+    let i = from
+    while i < to {
+        if !lines[i].starts_with("@@") || lines[i].starts_with("@@@") {
+            let s = lines[i]
+            if base[i].mark == "" && draft.act[i] == 0 && s != "" && !s.starts_with("diff --git ") && !s.starts_with("index ") && !s.starts_with("--- ") && !s.starts_with("+++ ") { extra = true }
+            i += 1
+            continue
+        }
+        let end = i+1
+        while end < to && (!lines[end].starts_with("@@") || lines[end].starts_with("@@@")) { end += 1 }
+        let changes = false
+        let visible = false
+        let auto = false
+        let context = false
+        for j in i+1..end {
+            if base[j].mark == "" { continue }
+            if base[j].mark == " " { if draft.act[j] == 0 && !base[j].auto { context = true }; continue }
+            changes = true
+            if base[j].auto { auto = true } else if draft.act[j] != 1 { visible = true }
+        }
+        if auto { imports = true }
+        if visible || !changes || (auto && (context || draft.act[i] == 0)) {
+            show(mut draft,i)
+            source = true
+        } else {
+            for j in i..end { if base[j].mark != "" || j == i { draft.act[j] = 1 } }
+        }
+        for j in i+1..end {
+            if !lines[j].starts_with("\\ No newline") || base[j].mark != "" { continue }
+            draft.act[j] = if draft.act[j-1] == 1 || (draft.act[j-1] == 2 && !base[j-1].auto) { 1 } else { 0 }
+        }
+        i = end
+    }
+    let named = lines[from].starts_with("diff --git ")
+    for i in from..to {
+        if base[i].mark != "" { continue }
+        let s = lines[i]
+        if s.starts_with("@@") && !s.starts_with("@@@") { continue }
+        if source || extra || (imports && draft.act[from] == 0) {
+            if s.starts_with("diff --git ") || s.starts_with("--- ") || s.starts_with("+++ ") { show(mut draft,i) }
+            if named && (s.starts_with("rename from ") || s.starts_with("copy from ")) && i+1 < to && draft.act[i] != draft.act[i+1] { show(mut draft,i); show(mut draft,i+1) }
+        } else if named { draft.act[i] = 1 }
+    }
+}
+
+// Marks the rows of one file as the draft has them and runs the Python checks.
+priv fn check_file(lines: Vec<str>,base: Vec<Row>,mut rows: Vec<Row>,draft: Draft,side: str,from: u64,to: u64) -> Issue {
+    for i in from..to {
+        rows[i].auto = base[i].auto
+        if rows[i].action != "" { rows[i].action = ""; rows[i].rendered = lines[i].clone() }
+    }
+    let problems: Vec<str> = []
+    let _ = place(lines,mut rows,drafted_plan(lines,base,draft,from,to),mut problems)
+    guard_imports(lines,mut rows,from,to)
+    python_guard(lines,mut rows,side,from,to)
+}
+
+priv fn python_file(base: Vec<Row>,from: u64,to: u64) -> bool {
+    for i in from..to { if base[i].py { return true } }
+    false
+}
+
+// True when it changed something that a moved block elsewhere may have to copy.
+priv fn repair_file(lines: Vec<str>,base: Vec<Row>,mut rows: Vec<Row>,mut draft: Draft,from: u64,to: u64) -> bool {
+    let changed = show_single_folds(base,mut draft,from,to)
+    settle_headers(lines,base,mut draft,from,to)
+    if !python_file(base,from,to) { return changed }
+    let steps: u64 = 0
+    let tired = false
+    while true {
+        let side = "+"
+        let issue = check_file(lines,base,mut rows,draft,side,from,to)
+        if issue.text == "" {
+            side = "-"
+            issue = check_file(lines,base,mut rows,draft,side,from,to)
+        }
+        if issue.text == "" { return changed }
+        changed = true
+        steps += 1
+        // The rows above the issue are settled. In a long file with very many
+        // problems, stop fixing them one by one and show the rest.
+        if steps*(to-from) > 2000000 {
+            for i in (if tired { from } else { issue.row })..to { show(mut draft,i) }
+            tired = true
+        }
+        ease(lines,base,mut rows,mut draft,issue,side,from,to)
+        while show_single_folds(base,mut draft,from,to) {}
+        settle_headers(lines,base,mut draft,from,to)
+    }
+    changed
+}
+
+// Shows as few rows as it takes to get past one problem.
+priv fn ease(lines: Vec<str>,base: Vec<Row>,mut rows: Vec<Row>,mut draft: Draft,issue: Issue,side: str,from: u64,to: u64) {
+    let at = issue.row
+    if draft.edits.contains(at) && (issue.text.starts_with("changed Python") || issue.text.starts_with("cannot shorten")) {
+        let _ = draft.edits.remove(at)
+        return
+    }
+    // A lone definition in a hunk of hidden changes would be hidden again.
+    let changes = false
+    for i in from..to { if base[i].hunk == base[at].hunk && base[i].mark != " " && !base[i].auto && draft.act[i] != 1 { changes = true } }
+    if !changes && base[at].mark == " " { show_hunk(base,mut draft,base[at].hunk,from,to); return }
+    let tries: Vec<Vec<u64>> = [[at]]
+    if at > from { tries.push([at-1]) }
+    if at+1 < to { tries.push([at+1]); tries.push([at,at+1]) }
+    if at > from { tries.push([at-1,at]) }
+    let around: Vec<u64> = []
+    let first = at
+    while first > from && draft.act[first-1] != 0 && base[first-1].hunk == base[at].hunk { first -= 1 }
+    let last = at
+    while last+1 < to && (last == at || draft.act[last] != 0) && base[last+1].hunk == base[at].hunk { last += 1 }
+    for i in first..=last { around.push(i) }
+    tries.push(move around)
+    for list in tries {
+        let before: Vec<u8> = []
+        let any = false
+        for i in list {
+            before.push(draft.act[i])
+            if draft.act[i] != 0 && base[i].hunk == base[at].hunk { any = true; draft.act[i] = 0 }
+        }
+        if !any { continue }
+        let next = check_file(lines,base,mut rows,draft,side,from,to)
+        // The checks go down the file, so a later row means this one passed.
+        if next.text == "" || next.row > at || next.text.starts_with("hides definition") { return }
+        for k in 0..list.len() { draft.act[list[k]] = before[k] }
+    }
+    show_hunk(base,mut draft,base[at].hunk,from,to)
+}
+
+priv fn show_hunk(base: Vec<Row>,mut draft: Draft,hunk: u64,from: u64,to: u64) {
+    for i in from..to { if base[i].hunk == hunk || i+1 == hunk { show(mut draft,i); let _ = draft.edits.remove(i) } }
+}
